@@ -53,7 +53,7 @@ on:
         default: true
       publish_cloud:
         type: boolean
-        default: true
+        default: false
       require_ai:
         type: boolean
         default: true
@@ -231,16 +231,10 @@ jobs:
             echo "REACHABLE_SCAN_MODE=${normalized_scan_mode}"
             echo "REACHABLE_SCAN_EXTRA_FLAGS=${REACHABLE_SCAN_EXTRA_FLAGS}"
           } >> "$GITHUB_ENV"
-          # Publishing from CI is OPT-IN on the CLI side: a key on a build
-          # agent is not consent, so `reachctl scan` no longer publishes
-          # just because REACHABLE_API_KEY resolves. This switch is now set
-          # BOTH ways -- =1 is what actually turns publishing on, and
-          # omitting it would silently stop every customer's uploads.
-          if [ "$normalized_publish_cloud" = "false" ]; then
-            echo "REACHABLE_AUTO_PUBLISH=0" >> "$GITHUB_ENV"
-          else
-            echo "REACHABLE_AUTO_PUBLISH=1" >> "$GITHUB_ENV"
-          fi
+          # A remediation run publishes nothing until its end. Publishing is
+          # off for every scan; only the final proof scan turns it on, and only
+          # when publish_cloud is true (default false).
+          echo "REACHABLE_AUTO_PUBLISH=0" >> "$GITHUB_ENV"
 
           normalized_mode="$(normalize_choice ai_mode "${REACHABLE_AI_MODE}" openai-codex openai-gpt anthropic-claude copilot-github)"
           if [ "$normalized_mode" = "openai-gpt" ] && [ "$normalized_remediate" = "true" ]; then
@@ -352,7 +346,7 @@ jobs:
           else
             export REACHABLE_SCAN_ROLE=observation
           fi
-          reachctl scan . --no-dashboard --ci \
+          reachctl scan . --no-dashboard --ci --no-publish \
             --fail-on "${baseline_fail_on}" \
             --branch "${GITHUB_REF_NAME:-${{ inputs.target_branch }}}" \
             --commit "$(git rev-parse HEAD)" \
@@ -524,11 +518,20 @@ jobs:
           fi
           # shellcheck disable=SC2206
           extra_args=(${REACHABLE_SCAN_EXTRA_FLAGS})
-          # The tree as the campaign left it (2.2). Publishes, and carries the
-          # same run_id as its entry scan so the cloud can pair them.
+          # The tree as the campaign left it (2.2). The only scan that may
+          # publish, and only when publish_cloud is true. Carries the same
+          # run_id as its entry scan so the cloud can pair them.
+          if [ "${REACHABLE_PUBLISH_CLOUD}" = "true" ]; then
+            export REACHABLE_AUTO_PUBLISH=1
+            publish_args=()
+          else
+            export REACHABLE_AUTO_PUBLISH=0
+            publish_args=(--no-publish)
+          fi
           export REACHABLE_SCAN_ROLE=campaign_final
           export REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
           reachctl scan . --no-dashboard --ci \
+            "${publish_args[@]}" \
             --fail-on "${REACHABLE_PROOF_FAIL_ON}" \
             --branch "$branch" \
             --commit "$(git rev-parse HEAD)" \

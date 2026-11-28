@@ -131,13 +131,14 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn("REACHABLE_PUBLISH_CLOUD: ${{ inputs.publish_cloud }}", surface)
             self.assertIn('normalize_bool publish_cloud "${REACHABLE_PUBLISH_CLOUD}"', surface)
             self.assertIn('echo "REACHABLE_AUTO_PUBLISH=0" >> "$GITHUB_ENV"', surface)
-        self.assertIn("uploads the baseline and final proof scans", ROOT_ACTION)
+        self.assertIn("upload the final proof scan", ROOT_ACTION)
+        self.assertIn("never uploaded", ROOT_ACTION)
         self.assertIn('reachctl scan . --ci --no-publish --branch "$branch"', REMEDIATION_CORE)
         # The dashboard follows the command line, not a CI variable, so a
         # pipeline that does not publish it must say so.
         self.assertIn('--commit "$(git rev-parse HEAD)" --no-dashboard', REMEDIATION_CORE)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("| `publish_cloud` | `true` |", readme)
+        self.assertIn("| `publish_cloud` | `false` |", readme)
         self.assertNotIn("Optional Reachable product/cloud entitlement or enrichment token", readme)
 
     def test_validator_tracks_publish_and_claude_contracts(self) -> None:
@@ -259,6 +260,19 @@ class ScanRoleStampTests(unittest.TestCase):
         for name, text in (("action.yml", ROOT_ACTION), ("auto-remediate.yml", WORKFLOW)):
             with self.subTest(file=name):
                 self.assertIn("REACHABLE_REMEDIATION_RUN_ID", text)
+
+    def test_only_the_final_scan_can_publish(self) -> None:
+        """Owner rule: nothing publishes during a remediation run; only the
+        final proof scan, and only when publish_cloud is true."""
+        for name, text in (("action.yml", ROOT_ACTION), ("auto-remediate.yml", WORKFLOW)):
+            with self.subTest(file=name):
+                self.assertIn("--ci --no-publish", text)  # baseline
+                self.assertIn('"${publish_args[@]}"', text)  # final
+                self.assertIn("publish_args=(--no-publish)", text)
+                self.assertEqual(text.count("export REACHABLE_AUTO_PUBLISH=1"), 1)
+                self.assertNotIn('echo "REACHABLE_AUTO_PUBLISH=1"', text)
+        self.assertRegex(WORKFLOW, r"publish_cloud:\n\s+type: boolean\n\s+default: false")
+        self.assertRegex(ROOT_ACTION, r"publish_cloud:\n.*\n\s+required: false\n\s+default: \"false\"")
 
     def test_publishing_is_switched_on_explicitly_not_inferred(self) -> None:
         """reachctl no longer publishes from CI just because a key

@@ -78,9 +78,9 @@ inputs:
     required: false
     default: "false"
   publish_cloud:
-    description: When reachable_api_key is set, upload the baseline scan and the final proof scan to your REACHABLE Security Center organization. Set false to keep every scan inside CI (sets REACHABLE_AUTO_PUBLISH=0). Per-batch rescans never upload.
+    description: When true and reachable_api_key is set, upload the final proof scan to your REACHABLE Security Center organization at the end of the run. The baseline and per-batch rescans are never uploaded.
     required: false
-    default: "true"
+    default: "false"
   artifact_name:
     description: Artifact name used when upload_artifacts=true.
     required: false
@@ -110,7 +110,7 @@ inputs:
     required: false
     default: ""
   reachable_api_key:
-    description: REACHABLE API key (rk_live_...) from your Security Center organization. Unlocks the plan entitlements and, unless publish_cloud=false, uploads the baseline and final proof scans to that organization. Leave empty for CI-only operation with no cloud egress.
+    description: REACHABLE API key (rk_live_...) from your Security Center organization. Unlocks the plan entitlements and, when publish_cloud=true, uploads the final proof scan to that organization. Leave empty for CI-only operation with no cloud egress.
     required: false
     default: ""
   reachable_github_token:
@@ -251,16 +251,10 @@ runs:
         echo "REACHABLE_UPLOAD_ARTIFACTS=${normalized_upload_artifacts}" >> "$GITHUB_ENV"
         echo "REACHABLE_PUBLISH_PAGES=${normalized_publish_pages}" >> "$GITHUB_ENV"
         echo "REACHABLE_PUBLISH_CLOUD=${normalized_publish_cloud}" >> "$GITHUB_ENV"
-        # Publishing from CI is OPT-IN on the CLI side: a key on a build
-        # agent is not consent, so `reachctl scan` no longer publishes
-        # just because REACHABLE_API_KEY resolves. This switch is now set
-        # BOTH ways -- =1 is what actually turns publishing on, and
-        # omitting it would silently stop every customer's uploads.
-        if [ "${normalized_publish_cloud}" = "false" ]; then
-          echo "REACHABLE_AUTO_PUBLISH=0" >> "$GITHUB_ENV"
-        else
-          echo "REACHABLE_AUTO_PUBLISH=1" >> "$GITHUB_ENV"
-        fi
+        # A remediation run publishes nothing until its end. Publishing is
+        # off for every scan; only the final proof scan turns it on, and only
+        # when publish_cloud is true (default false).
+        echo "REACHABLE_AUTO_PUBLISH=0" >> "$GITHUB_ENV"
         echo "REACHABLE_REQUIRE_AI=${normalized_require_ai}" >> "$GITHUB_ENV"
         echo "REACHABLE_FRESH_SCAN=${normalized_fresh_scan}" >> "$GITHUB_ENV"
         normalized_timeout="$(normalize_positive_int agent_timeout_sec "${REACHABLE_AGENT_TIMEOUT_SEC}")"
@@ -407,7 +401,7 @@ runs:
         else
           export REACHABLE_SCAN_ROLE=observation
         fi
-        reachctl scan . --no-dashboard --ci \
+        reachctl scan . --no-dashboard --ci --no-publish \
           --fail-on "${baseline_fail_on}" \
           --branch "${REACHABLE_TARGET_BRANCH}" \
           --commit "$(git rev-parse HEAD)" \
@@ -552,11 +546,20 @@ runs:
         fi
         # shellcheck disable=SC2206
         extra_args=(${REACHABLE_SCAN_EXTRA_FLAGS})
-        # The tree as the campaign left it (2.2). Publishes, and carries the
-        # same run_id as its entry scan so the cloud can pair them.
+        # The tree as the campaign left it (2.2). The only scan that may
+        # publish, and only when publish_cloud is true. Carries the same
+        # run_id as its entry scan so the cloud can pair them.
+        if [ "${REACHABLE_PUBLISH_CLOUD}" = "true" ]; then
+          export REACHABLE_AUTO_PUBLISH=1
+          publish_args=()
+        else
+          export REACHABLE_AUTO_PUBLISH=0
+          publish_args=(--no-publish)
+        fi
         export REACHABLE_SCAN_ROLE=campaign_final
         export REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
         reachctl scan . --no-dashboard --ci \
+          "${publish_args[@]}" \
           --fail-on "${REACHABLE_PROOF_FAIL_ON}" \
           --branch "$branch" \
           --commit "$(git rev-parse HEAD)" \
