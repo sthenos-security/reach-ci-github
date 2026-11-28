@@ -134,7 +134,7 @@ than the branch you want the remediation PR to target.
 
 - `REACHABLE_API_KEY` (`rk_live_...`): created once in your organization at
   <https://sthenosec.com> (Settings, API Keys). Not needed to scan or
-  remediate. With `publish_cloud: true`, the final proof scan uploads to that
+  remediate. With `publish_cloud: true`, the final scan (the baseline when `remediate` is false) uploads to that
   organization at the end of the run (default `false`: the key is for
   entitlements only). With the
   reusable workflow and `secrets: inherit`, a repository or organization
