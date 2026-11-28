@@ -266,10 +266,14 @@ class ScanRoleStampTests(unittest.TestCase):
         final proof scan, and only when publish_cloud is true."""
         for name, text in (("action.yml", ROOT_ACTION), ("auto-remediate.yml", WORKFLOW)):
             with self.subTest(file=name):
-                self.assertIn("--ci --no-publish", text)  # baseline
-                self.assertIn('"${publish_args[@]}"', text)  # final
-                self.assertIn("publish_args=(--no-publish)", text)
-                self.assertEqual(text.count("export REACHABLE_AUTO_PUBLISH=1"), 1)
+                # Remediation follows: baseline never publishes. No
+                # remediation: the baseline is the only scan and publishes
+                # when publish_cloud is true.
+                self.assertIn("# Remediation follows: the baseline is never published.", text)
+                self.assertIn("# No remediation: this baseline is the run's only and final scan", text)
+                self.assertEqual(text.count("export REACHABLE_AUTO_PUBLISH=1"), 2)
+                self.assertEqual(text.count("publish_args=(--no-publish)"), 3)
+                self.assertEqual(text.count('"${publish_args[@]}"'), 2)
                 self.assertNotIn('echo "REACHABLE_AUTO_PUBLISH=1"', text)
         self.assertRegex(WORKFLOW, r"publish_cloud:\n\s+type: boolean\n\s+default: false")
         self.assertRegex(ROOT_ACTION, r"publish_cloud:\n.*\n\s+required: false\n\s+default: \"false\"")

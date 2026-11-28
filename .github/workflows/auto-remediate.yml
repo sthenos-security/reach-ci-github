@@ -343,10 +343,21 @@ jobs:
           if [ "${REACHABLE_REMEDIATE_ENABLED}" = "true" ]; then
             export REACHABLE_SCAN_ROLE=campaign_entry
             export REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
+            # Remediation follows: the baseline is never published.
+            publish_args=(--no-publish)
           else
             export REACHABLE_SCAN_ROLE=observation
+            # No remediation: this baseline is the run's only and final scan, so
+            # it publishes when publish_cloud is true.
+            if [ "${REACHABLE_PUBLISH_CLOUD}" = "true" ]; then
+              export REACHABLE_AUTO_PUBLISH=1
+              publish_args=()
+            else
+              publish_args=(--no-publish)
+            fi
           fi
-          reachctl scan . --no-dashboard --ci --no-publish \
+          reachctl scan . --no-dashboard --ci \
+            "${publish_args[@]}" \
             --fail-on "${baseline_fail_on}" \
             --branch "${GITHUB_REF_NAME:-${{ inputs.target_branch }}}" \
             --commit "$(git rev-parse HEAD)" \
