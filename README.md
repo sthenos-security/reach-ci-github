@@ -134,7 +134,7 @@ than the branch you want the remediation PR to target.
 
 - `REACHABLE_API_KEY` (`rk_live_...`): created once in your organization at
   <https://sthenosec.com> (Settings, API Keys). Not needed to scan or
-  remediate. With `publish_cloud: true`, the final proof scan uploads to that
+  remediate. With `publish_cloud: true`, the final scan (the baseline when `remediate` is false) uploads to that
   organization at the end of the run (default `false`: the key is for
   entitlements only). With the
   reusable workflow and `secrets: inherit`, a repository or organization
@@ -222,7 +222,7 @@ Recommended production defaults:
 | `rescan_strategy` | `each_batch` | Proves each batch against fresh DB evidence. |
 | `create_pr` | `true` | Keeps merge approval in normal GitHub review controls. |
 | `publish_report` | `true` | Gives reviewers a stable proof artifact when Reachable setup succeeded; otherwise the workflow skips report rendering instead of failing late. |
-| `publish_cloud` | `false` | When `true` and `REACHABLE_API_KEY` is set, the final proof scan uploads to your REACHABLE Security Center organization at the end of the run. The baseline and per-batch rescans never upload. |
+| `publish_cloud` | `false` | When `true` and `REACHABLE_API_KEY` is set, the final proof scan uploads to your REACHABLE Security Center organization at the end of the run. With `remediate: false` the baseline is the run's only scan, so it is the one that uploads. With `remediate: true` the baseline and per-batch rescans never upload. |
 | `fresh_scan` | `false` | Faster normal CI; use `true` for release smoke tests. |
 GitHub demo repositories consume this toolkit through the same customer path.
 They use latest-by-default Reachable installation, `fresh_scan=true`, and
@@ -440,7 +440,7 @@ caller workflow.
 | `proof_fail_on` | empty | `proof_fail_on` | Optional post-remediation proof threshold override. Empty reuses `fail_on`. |
 | `create_pr` | `true` | `create_pr` | Opens a PR only after a branch is pushed. |
 | `publish_report` | `true` | `publish_report` | Publishes sanitized proof artifacts. If Reachable never finished setup, the workflow skips report rendering instead of failing during cleanup. |
-| `publish_cloud` | `false` | `publish_cloud` | Uploads only the final proof scan to the Security Center organization behind `REACHABLE_API_KEY`, at the end of the run. Publishing is off (`REACHABLE_AUTO_PUBLISH=0`) for every other scan. Per-batch rescans never upload. |
+| `publish_cloud` | `false` | `publish_cloud` | Uploads only the run's final scan to the Security Center organization behind `REACHABLE_API_KEY`. With remediation that is the final proof scan; with `remediate: false` it is the baseline scan (the only scan). Publishing is off (`REACHABLE_AUTO_PUBLISH=0`) for every other scan. Per-batch rescans never upload. |
 | `require_ai` | `true` | `require_ai` | Fails early when the selected provider key is missing. |
 | `fresh_scan` | `false` | `fresh_scan` | Deletes `~/.reachable` before install/scan when true. |
 | `schedule_cron` | empty | `on.schedule` | Optional cron trigger in the generated caller workflow. |
@@ -521,7 +521,7 @@ workflow calls this reusable workflow.
 | `scan_extra_flags` | empty | Trusted maintainer-controlled flags passed to `reachctl scan`; keep empty unless Reachable support asks for a specific scan flag. |
 | `create_pr` | `true` | Open a PR after DB proof passes. |
 | `publish_report` | `true` | Publish sanitized proof artifacts and status page. |
-| `publish_cloud` | `false` | Upload the final proof scan to the Security Center when `reachable_api_key` is set. |
+| `publish_cloud` | `false` | Upload the final scan to the Security Center when `reachable_api_key` is set: the final proof scan, or the baseline when `remediate` is false. |
 | `require_ai` | `true` | Fail early if the selected provider key is missing. |
 | `fresh_scan` | `false` | Delete the local Reachable cache before the scan. |
 | `reachable_dist_repo` | `sthenos-security/reach-dist` | Ignored. REACHABLE installs only from `https://sthenosec.com/download/install.sh`, with no fallback; kept so existing callers do not fail. |
@@ -592,9 +592,10 @@ The workflow must not publish private remediation prompts, generated rules,
 agent transcripts, raw witnesses, or local databases.
 
 When `REACHABLE_API_KEY` is set and `publish_cloud` is `true` (default
-`false`), the final proof scan is also uploaded at the end of the run to the REACHABLE
+`false`), the final scan is also uploaded at the end of the run (the final proof scan, or
+the baseline scan when `remediate` is `false`, since it is then the only scan) to the REACHABLE
 Security Center organization that owns the key, the same payload `reachctl
-publish` sends from a desktop. The baseline scan and per-batch rescans
+publish` sends from a desktop. With remediation, the baseline scan and per-batch rescans
 run with `--no-publish` and never leave the runner. Each upload counts against
 the organization's plan quota (Free: 3 repos / 100 scans per month).
 
