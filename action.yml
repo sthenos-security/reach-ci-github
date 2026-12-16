@@ -344,9 +344,14 @@ runs:
         REACHABLE_GITHUB_TOKEN: ${{ inputs.reachable_github_token }}
         MCP_GITHUB_TOKEN: ${{ inputs.mcp_github_token }}
         GITHUB_TOKEN: ${{ github.token }}
+        # Read only by the AI key probe (setup-reachable `agent`).
+        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
       with:
         dist-base-url: ${{ inputs.reachable_dist_base_url }}
         fresh-scan: ${{ inputs.fresh_scan }}
+        # Probe the AI key before any scan whenever this run uses AI.
+        agent: ${{ (env.REACHABLE_AGENT == 'claude' || env.REACHABLE_AGENT == 'codex') && (env.REACHABLE_REQUIRE_AI == 'true' || env.REACHABLE_REMEDIATE_ENABLED == 'true') && env.REACHABLE_AGENT || '' }}
 
     - name: Write NOP integration artifacts
       if: ${{ env.REACHABLE_SCAN_MODE == 'nop' }}

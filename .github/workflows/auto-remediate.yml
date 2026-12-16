@@ -286,12 +286,16 @@ jobs:
           REACHABLE_GITHUB_TOKEN: ${{ secrets.REACHABLE_GITHUB_TOKEN }}
           MCP_GITHUB_TOKEN: ${{ secrets.MCP_GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
+          # Read only by the AI key probe (setup-reachable `agent`).
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         with:
           dist-base-url: ${{ inputs.reachable_dist_base_url }}
           fresh-scan: ${{ inputs.fresh_scan }}
           source-ref: ${{ inputs.reachable_source_ref }}
           source-token: ${{ secrets.REACH_CORE_TOKEN }}
-          agent: ${{ (env.REACHABLE_AGENT == 'claude' || env.REACHABLE_AGENT == 'codex') && env.REACHABLE_AGENT || '' }}
+          # Probe the AI key before any scan whenever this run uses AI.
+          agent: ${{ (env.REACHABLE_AGENT == 'claude' || env.REACHABLE_AGENT == 'codex') && (env.REACHABLE_REQUIRE_AI == 'true' || env.REACHABLE_REMEDIATE_ENABLED == 'true') && env.REACHABLE_AGENT || '' }}
 
       - name: Write NOP integration artifacts
         if: ${{ env.REACHABLE_SCAN_MODE == 'nop' }}

@@ -24,26 +24,61 @@ inputs:
     default: ""
   agent:
     description: >-
-      Optional. claude|codex. When set (source-ref only today -- ci-preflight.sh
-      validates the credential for ANY mode, but this action's wheel path has
-      no agent-credential step to gate), makes one real API call with that
-      agent's credential before install starts and fails loudly if it's
-      missing, invalid, or out of credit -- instead of discovering that after
-      a scan already ran.
+      Optional. claude|codex. Set it only when the run uses AI. Proves the
+      agent's key can do work before any scan, and fails loudly if it is
+      missing, invalid, or out of credit. source-ref: ci-preflight.sh --agent.
+      Wheel install: after install, `reachctl doctor --agent-safe --check-keys
+      --json` probes each AI key in the step env (OPENAI_API_KEY first), alone.
+      The caller passes the keys in the step's env.
     required: false
     default: ""
 
 runs:
   using: composite
   steps:
+    # The cache is keyed on the Reachable version this run installs, so a run
+    # on an unchanged release restores an exact hit and saves nothing.
+    - name: Resolve Reachable version
+      id: version
+      shell: bash
+      env:
+        DIST_BASE_URL: ${{ inputs.dist-base-url }}
+        SOURCE_REF: ${{ inputs.source-ref }}
+      run: |
+        set -euo pipefail
+        if [ -n "${SOURCE_REF}" ]; then
+          version="source-${SOURCE_REF}"
+        else
+          # The same pointer the installer reads: the candidate's latest.json,
+          # else the first-party download manifest.
+          if [ -n "${DIST_BASE_URL}" ]; then
+            pointer="${DIST_BASE_URL%/}/latest.json"
+          else
+            pointer="https://sthenosec.com/download/manifest.json"
+          fi
+          pointer_json="$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 "$pointer")" || {
+            echo "Could not fetch ${pointer} to resolve the Reachable version." >&2
+            exit 2
+          }
+          version="$(printf '%s' "$pointer_json" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin).get("version") or "")')"
+          if [ -z "$version" ]; then
+            echo "Could not resolve the Reachable version from ${pointer}." >&2
+            exit 2
+          fi
+        fi
+        version="$(printf '%s' "$version" | tr -c 'A-Za-z0-9._-' '_')"
+        echo "Reachable version for the cache key: ${version}"
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
     - name: Restore Reachable cache
+      id: restore-cache
       if: ${{ inputs.fresh-scan != 'true' }}
       uses: actions/cache/restore@v4
       with:
         path: ~/.reachable
-        key: reachable-${{ runner.os }}-${{ github.repository_id }}-latest-${{ github.run_id }}-${{ github.run_attempt }}
+        key: reachable-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}
         restore-keys: |
-          reachable-${{ runner.os }}-${{ github.repository_id }}-latest-
           reachable-${{ runner.os }}-${{ github.repository_id }}-
           reachable-${{ runner.os }}-
 
@@ -114,9 +149,85 @@ runs:
         reachctl version
         echo "Reachable cache size: $(du -sh "$HOME/.reachable" 2>/dev/null | awk '{print $1}' || echo 0)"
 
+    # Saved only after a successful install, and only when this version's key
+    # was not restored exactly: a hit means the cache already holds it.
     - name: Save Reachable cache
-      if: always()
+      if: ${{ steps.restore-cache.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v4
       with:
         path: ~/.reachable
-        key: reachable-${{ runner.os }}-${{ github.repository_id }}-latest-${{ github.run_id }}-${{ github.run_attempt }}
+        key: reachable-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}
+
+    # Wheel install: prove the AI key works BEFORE any scan, with the product's
+    # own probe (`reachctl doctor --agent-safe --check-keys --json`, the `ai`
+    # connection; "working" = usable). Each AI key in the env is probed alone,
+    # OPENAI_API_KEY first, and its state is reported by variable name. The
+    # doctor's output is never printed: only parsed fields are.
+    - name: Prove the AI key works
+      if: ${{ inputs.source-ref == '' && inputs.agent != '' }}
+      shell: bash
+      env:
+        AGENT: ${{ inputs.agent }}
+      run: |
+        set -euo pipefail
+        case "${AGENT}" in
+          codex) required_key=OPENAI_API_KEY ;;
+          claude) required_key=ANTHROPIC_API_KEY ;;
+          *) echo "agent must be claude or codex; got '${AGENT}'." >&2; exit 2 ;;
+        esac
+        states="$(python3 - <<'PY'
+        import json, os, re, subprocess, tempfile
+
+        AI_KEY_ORDER = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY")
+
+        def state_of(name):
+            env = {k: v for k, v in os.environ.items() if k not in AI_KEY_ORDER}
+            env[name] = os.environ[name]
+            with tempfile.TemporaryDirectory(prefix="reachable-ai-probe-") as workspace:
+                try:
+                    proc = subprocess.run(
+                        ["reachctl", "doctor", "--agent-safe", "--check-keys", "--json"],
+                        cwd=workspace, env=env, capture_output=True, text=True, timeout=180, check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    return "probe-timed-out"
+            if proc.returncode != 0:
+                return f"probe-failed-exit-{proc.returncode}"
+            # The venv bootstrap banner may precede the JSON; it starts at the first "{" line.
+            out = proc.stdout
+            start = out.find("\n{")
+            try:
+                payload = json.loads(out[start + 1:] if start >= 0 else out)
+            except ValueError:
+                return "unreadable-doctor-json"
+            connections = payload.get("connections")
+            if not isinstance(connections, list):
+                status = payload.get("status")
+                connections = status.get("connections") if isinstance(status, dict) else None
+            ai = next((c for c in connections or [] if isinstance(c, dict) and c.get("id") == "ai"), None)
+            if ai is None:
+                return "no-ai-connection-reported"
+            if ai.get("state") == "working":
+                return "working"
+            reason = str(ai.get("reason_code") or ai.get("state") or "unknown")
+            return re.sub(r"[^A-Za-z0-9_.-]", "_", reason)[:60]
+
+        for name in AI_KEY_ORDER:
+            if os.environ.get(name):
+                print(f"{name} {state_of(name)}")
+        PY
+        )"
+        required_state="not-set"
+        working=()
+        while read -r name state; do
+          [ -n "$name" ] || continue
+          echo "AI key ${name}: ${state}"
+          if [ "$state" = "working" ]; then working+=("$name"); fi
+          if [ "$name" = "$required_key" ]; then required_state="$state"; fi
+        done <<< "$states"
+        echo "Working AI keys: ${working[*]:-none}"
+        if [ "$required_state" != "working" ]; then
+          echo "::error title=AI key not usable::agent=${AGENT} needs ${required_key}, and it is ${required_state}. Fix or top up ${required_key}; no scan was started."
+          exit 2
+        fi
+        echo "${required_key} works for agent=${AGENT}."

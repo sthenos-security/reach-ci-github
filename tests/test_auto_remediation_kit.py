@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import stat
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -10,6 +14,7 @@ WORKFLOW = (ROOT / ".github" / "workflows" / "auto-remediate.yml").read_text(enc
 VALIDATOR = (ROOT / "scripts" / "validate-workflows.py").read_text(encoding="utf-8")
 RUN_AGENT = (ROOT / "scripts" / "run-agent.sh").read_text(encoding="utf-8")
 REMEDIATION_CORE = (ROOT / "scripts" / "remediation-core.sh").read_text(encoding="utf-8")
+SETUP_ACTION = (ROOT / "actions" / "setup-reachable" / "action.yml").read_text(encoding="utf-8")
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -192,6 +197,83 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("Reachable CI Action requires a checked-out repository.", ROOT_ACTION)
         self.assertIn("upload_artifacts", ROOT_ACTION)
         self.assertIn("publish_pages", ROOT_ACTION)
+
+
+class SetupCacheAndInstallTests(unittest.TestCase):
+    def test_cache_is_keyed_on_the_resolved_version_and_saved_only_on_a_miss(self) -> None:
+        key = "key: reachable-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}"
+        self.assertEqual(SETUP_ACTION.count(key), 2)  # restore and save use the same key
+        self.assertNotIn("github.run_id", SETUP_ACTION)
+        self.assertIn("if: ${{ steps.restore-cache.outputs.cache-hit != 'true' }}", SETUP_ACTION)
+        self.assertIn('pointer="https://sthenosec.com/download/manifest.json"', SETUP_ACTION)
+        self.assertIn('pointer="${DIST_BASE_URL%/}/latest.json"', SETUP_ACTION)
+
+    def test_hardened_example_installs_scanner_only(self) -> None:
+        hardened = (ROOT / "examples" / "hardened-scan" / ".github" / "workflows" / "reachable-hardened.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("reach-dist/main/install.sh | bash -s -- --no-vibe", hardened)
+
+
+def _probe_step_script() -> str:
+    """The `run:` body of setup-reachable's AI key probe step, dedented as the runner sees it."""
+    step = SETUP_ACTION[SETUP_ACTION.index("    - name: Prove the AI key works"):]
+    body = step[step.index("      run: |\n") + len("      run: |\n"):]
+    return textwrap.dedent(body)
+
+
+class AiKeyProbeTests(unittest.TestCase):
+    """Run the probe step against a fake reachctl: the doctor reports a usable OpenAI key and an
+    out-of-credit Anthropic key, and refuses to run with more than one AI key in its env."""
+
+    FAKE_REACHCTL = """#!/usr/bin/env bash
+n=0
+for k in OPENAI_API_KEY ANTHROPIC_API_KEY OPENROUTER_API_KEY XAI_API_KEY; do [ -n "${!k:-}" ] && n=$((n+1)); done
+[ "$n" -eq 1 ] || exit 3
+[ "$*" = "doctor --agent-safe --check-keys --json" ] || exit 4
+echo "venv bootstrap banner"
+if [ -n "${OPENAI_API_KEY:-}" ]; then
+  echo '{"connections":[{"id":"ai","state":"working","provider":"openai"}]}'
+else
+  echo '{"connections":[{"id":"ai","state":"failing","provider":"anthropic","reason_code":"credit_exhausted"}]}'
+fi
+"""
+    DUMMY_KEY = "-----BEGIN DUMMY-----\nnot-a-key\n-----END DUMMY-----"
+
+    def _run(self, agent: str, keys: tuple[str, ...]) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "reachctl"
+            fake.write_text(self.FAKE_REACHCTL, encoding="utf-8")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            env = {"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp, "AGENT": agent}
+            env.update({name: self.DUMMY_KEY for name in keys})
+            return subprocess.run(
+                ["bash", "-c", _probe_step_script()], env=env, capture_output=True, text=True, check=False
+            )
+
+    def test_working_key_passes_and_each_key_is_named(self) -> None:
+        proc = self._run("codex", ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("AI key OPENAI_API_KEY: working", proc.stdout)
+        self.assertIn("AI key ANTHROPIC_API_KEY: credit_exhausted", proc.stdout)
+        self.assertIn("Working AI keys: OPENAI_API_KEY", proc.stdout)
+        self.assertNotIn("not-a-key", proc.stdout + proc.stderr)
+
+    def test_out_of_credit_key_fails_before_the_scan(self) -> None:
+        proc = self._run("claude", ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("agent=claude needs ANTHROPIC_API_KEY, and it is credit_exhausted", proc.stdout)
+        self.assertNotIn("not-a-key", proc.stdout + proc.stderr)
+
+    def test_missing_key_fails_by_name(self) -> None:
+        proc = self._run("codex", ())
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("agent=codex needs OPENAI_API_KEY, and it is not-set", proc.stdout)
+
+    def test_callers_pass_the_agent_only_when_the_run_uses_ai(self) -> None:
+        gate = "(env.REACHABLE_REQUIRE_AI == 'true' || env.REACHABLE_REMEDIATE_ENABLED == 'true') && env.REACHABLE_AGENT"
+        self.assertIn(gate, WORKFLOW)
+        self.assertIn(gate, ROOT_ACTION)
 
 
 if __name__ == "__main__":

@@ -130,7 +130,9 @@ jobs:
             -e GITHUB_TOKEN -e FAIL_ON \
             python:3.12-slim bash -eu -c '
               apt-get update -qq && apt-get install -y -qq curl git >/dev/null
-              curl -sL https://raw.githubusercontent.com/sthenos-security/reach-dist/main/install.sh | bash
+              # CI install: scanner only, no daemon. The container hides GITHUB_ACTIONS
+              # from the installer, so say --no-vibe explicitly.
+              curl -sL https://raw.githubusercontent.com/sthenos-security/reach-dist/main/install.sh | bash -s -- --no-vibe
               export PATH="$HOME/.reachable/venv/bin:$PATH"
               reachctl doctor --yes
               reachctl scan /workspace \
