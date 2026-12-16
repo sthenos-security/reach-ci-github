@@ -305,6 +305,29 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         self.assertNotIn("ACTION REQUIRED   ", REMEDIATION_CORE)
 
 
+class PagesPublishTests(unittest.TestCase):
+    """A failed run must never replace the last good public proof page; its
+    report still goes to the run's artifacts."""
+
+    def _step_if(self, name: str) -> str:
+        step = WORKFLOW[WORKFLOW.index(f"      - name: {name}\n"):]
+        step = step[: step.index("\n      - name:", 1)] if "\n      - name:" in step[1:] else step
+        for line in step.splitlines():
+            if line.strip().startswith("if:"):
+                return line.strip()
+        self.fail(f"step {name!r} has no if:")
+
+    def test_pages_steps_run_only_on_success(self) -> None:
+        for name in ("Configure Pages", "Upload Pages artifact", "Deploy Pages"):
+            with self.subTest(step=name):
+                cond = self._step_if(name)
+                self.assertIn("success() && inputs.publish_report", cond)
+                self.assertNotIn("always()", cond)
+
+    def test_artifact_upload_still_runs_on_failure(self) -> None:
+        self.assertEqual(self._step_if("Upload Reachable artifacts"), "if: always()")
+
+
 if __name__ == "__main__":
     unittest.main()
 

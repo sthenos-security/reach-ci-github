@@ -622,16 +622,16 @@ jobs:
           path: .reachable/ci-artifacts/**
 
       - name: Configure Pages
-        if: ${{ always() && inputs.publish_report && hashFiles('.reachable/ci-artifacts/release-proof/index.html') != '' }}
+        if: ${{ success() && inputs.publish_report && hashFiles('.reachable/ci-artifacts/release-proof/index.html') != '' }}
         uses: actions/configure-pages@v6
 
       - name: Upload Pages artifact
-        if: ${{ always() && inputs.publish_report && hashFiles('.reachable/ci-artifacts/release-proof/index.html') != '' }}
+        if: ${{ success() && inputs.publish_report && hashFiles('.reachable/ci-artifacts/release-proof/index.html') != '' }}
         uses: actions/upload-pages-artifact@v5
         with:
           path: .reachable/ci-artifacts/release-proof
 
       - name: Deploy Pages
         id: deploy-pages
-        if: ${{ always() && inputs.publish_report && hashFiles('.reachable/ci-artifacts/release-proof/index.html') != '' }}
+        if: ${{ success() && inputs.publish_report && hashFiles('.reachable/ci-artifacts/release-proof/index.html') != '' }}
         uses: actions/deploy-pages@v5
