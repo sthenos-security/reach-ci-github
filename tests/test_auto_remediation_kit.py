@@ -138,7 +138,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn('echo "REACHABLE_AUTO_PUBLISH=0" >> "$GITHUB_ENV"', surface)
         self.assertIn("upload the final proof scan", ROOT_ACTION)
         self.assertIn("never uploaded", ROOT_ACTION)
-        self.assertIn('reachctl scan . --ci --no-publish --branch "$branch"', REMEDIATION_CORE)
+        self.assertIn('reachctl scan . --ci --no-publish --fail-on any --branch "$branch"', REMEDIATION_CORE)
         # The dashboard follows the command line, not a CI variable, so a
         # pipeline that does not publish it must say so.
         self.assertIn('--commit "$(git rev-parse HEAD)" --no-dashboard', REMEDIATION_CORE)
@@ -274,6 +274,35 @@ fi
         gate = "(env.REACHABLE_REQUIRE_AI == 'true' || env.REACHABLE_REMEDIATE_ENABLED == 'true') && env.REACHABLE_AGENT"
         self.assertIn(gate, WORKFLOW)
         self.assertIn(gate, ROOT_ACTION)
+
+
+class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
+    """B3: the coding agent echoes its input, so its output must stay out of the
+    (public) job log. B4: the batch loop stops on reachctl's exit code once the
+    rescan leaves nothing actionable. The scenarios run in
+    scripts/test-remediation-core-sanitizers.sh against a fake reachctl/agent."""
+
+    def test_core_runs_the_private_log_and_stop_scenarios(self) -> None:
+        proc = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "test-remediation-core-sanitizers.sh")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("remediation-core sanitizer smoke ok (5 cases)", proc.stdout)
+
+    def test_agent_output_goes_to_the_private_log_only(self) -> None:
+        self.assertIn('agent_log_dir="${REACHABLE_AGENT_LOG_DIR:-.reachable/private-agent-logs}"', REMEDIATION_CORE)
+        self.assertIn('> "$agent_log" 2>&1 || agent_status=$?', REMEDIATION_CORE)
+        self.assertIn('exit "$agent_status"', REMEDIATION_CORE)
+        action = (ROOT / "actions" / "remediation-core" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn('export REACHABLE_SANITIZE_AGENT_LOG_PY="$toolkit_root/scripts/sanitize-agent-log.py"', action)
+
+    def test_rescan_gates_on_reachctl_exit_code(self) -> None:
+        self.assertIn("--fail-on any", REMEDIATION_CORE)
+        self.assertIn('case "$rescan_status" in', REMEDIATION_CORE)
+        self.assertNotIn("ACTION REQUIRED   ", REMEDIATION_CORE)
 
 
 if __name__ == "__main__":

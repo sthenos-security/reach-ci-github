@@ -1,56 +1,46 @@
 #!/usr/bin/env bash
+# Runs scripts/remediation-core.sh against a fake reachctl and a fake coding
+# agent. Proves input sanitizing, that the agent's output (which echoes the
+# private prompt) stays out of the job log, and that the batch loop stops on
+# reachctl's own exit code once the rescan leaves nothing actionable.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 
-repo="$tmpdir/repo"
 bin_dir="$tmpdir/bin"
-mkdir -p "$repo" "$bin_dir"
+mkdir -p "$bin_dir"
+PROMPT_MARKER="PRIVATE-PROMPT-7f3a remediation instructions"
 
+# Fake reachctl. Each bundle gets run id fake-run-N. The per-batch rescan exits
+# 2 (findings remain) until scan number FAKE_CLEAN_AFTER_SCANS, then 0;
+# FAKE_SCAN_EXIT forces an exit code (scan error).
 cat > "$bin_dir/reachctl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-
 case "${1:-}" in
   remediate)
-    output_dir=""
-    cleanup=false
-    emit_prompt=false
-    run_id=""
+    output_dir=""; cleanup=false; emit_prompt=false; run_id=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --output-dir)
-          output_dir="${2:-}"
-          shift 2
-          ;;
-        --cleanup)
-          cleanup=true
-          shift
-          ;;
-        --emit-prompt)
-          emit_prompt=true
-          shift
-          ;;
-        --run-id)
-          run_id="${2:-}"
-          shift 2
-          ;;
-        *)
-          shift
-          ;;
+        --output-dir) output_dir="${2:-}"; shift 2 ;;
+        --cleanup) cleanup=true; shift ;;
+        --emit-prompt) emit_prompt=true; shift ;;
+        --run-id) run_id="${2:-}"; shift 2 ;;
+        *) shift ;;
       esac
     done
     if [[ "$emit_prompt" == "true" ]]; then
-      # G1 contract: the prompt is recomposed from remediation.db by run id and
-      # arrives on stdout. Refuse an id we never issued -- a fake that answers
-      # any id would let the core pass while parsing the wrong line.
-      if [[ "$run_id" != "fake-run-001" ]]; then
+      # The prompt is recomposed from the database by run id, on stdout.
+      # Refuse an id never issued: a fake that answers any id would let the
+      # core pass while parsing the wrong line.
+      issued="$(cat "$PWD/.fake-bundles" 2>/dev/null || echo 0)"
+      if [[ "$run_id" != "fake-run-${issued}" ]]; then
         echo "emit-prompt asked for unknown run id: $run_id" >&2
         exit 2
       fi
-      printf 'fake remediation prompt recomposed from db\n'
+      printf '%s\n' "$FAKE_PROMPT"
       exit 0
     fi
     if [[ "$output_dir" != ".reachable/remediation-bundle" ]]; then
@@ -61,17 +51,31 @@ case "${1:-}" in
       rm -rf "$output_dir"
       exit 0
     fi
-    mkdir -p "$output_dir/ai-rules"
-    printf 'fake remediation prompt\n' > "$output_dir/prompt.md"
-    printf '{"selected_rule_count":1,"selected_rules":[{"rule_id":"demo-rule"}]}\n' > "$output_dir/bundle.json"
-    printf '{"rules":["demo-rule"]}\n' > "$output_dir/ai-rules/rules.json"
-    # G1 contract: the bundle step announces the run id the core must hand back
-    # to --emit-prompt; without this line the core refuses to proceed.
-    printf 'run id: fake-run-001\n'
+    n=$(( $(cat "$PWD/.fake-bundles" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$PWD/.fake-bundles"
+    mkdir -p "$output_dir"
+    printf '%s\n' "$FAKE_PROMPT" > "$output_dir/prompt.md"
+    printf '{"selected_rule_count":14}\n' > "$output_dir/bundle.json"
+    printf 'remediation bundle written\n  run id: fake-run-%s\n' "$n"
     ;;
   scan)
-    mkdir -p .reachable/ci-artifacts
-    printf '{"scan":"ok"}\n' > .reachable/ci-artifacts/fake-scan.json
+    printf '%s\n' "$*" >> "$PWD/scan-args.log"
+    n=$(( $(cat "$PWD/.fake-scans" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$PWD/.fake-scans"
+    if [[ -n "${FAKE_SCAN_EXIT:-}" ]]; then
+      exit "$FAKE_SCAN_EXIT"
+    fi
+    case " $* " in
+      *" --fail-on any "*) ;;
+      *) echo "rescan must gate with --fail-on any: $*" >&2; exit 9 ;;
+    esac
+    # The banner is printed either way; the core must not read it.
+    if [[ "$n" -ge "${FAKE_CLEAN_AFTER_SCANS:-99}" ]]; then
+      printf '  ACTION REQUIRED   0\n'
+      exit 0
+    fi
+    printf '  ACTION REQUIRED   0\n'
+    exit 2
     ;;
   *)
     echo "unexpected reachctl command: $*" >&2
@@ -81,54 +85,134 @@ esac
 SH
 chmod +x "$bin_dir/reachctl"
 
+# Fake coding agent: echoes its input the way codex does (a "user" block with
+# the prompt), edits a file, and exits FAKE_AGENT_EXIT.
 cat > "$bin_dir/fake-agent.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 agent="${1:?agent required}"
 prompt="${2:?prompt required}"
-if [ "$prompt" = "-" ]; then
-  # G1 contract: the prompt arrives on stdin, never as a workspace file.
-  prompt_text="$(cat)"
-  case "$prompt_text" in
-    *"recomposed from db"*) ;;
-    *)
-      echo "agent runner got the wrong prompt on stdin: $prompt_text" >&2
-      exit 1
-      ;;
-  esac
-else
-  test -f "$prompt"
-fi
-printf 'agent=%s\n' "$agent" > remediation.txt
+# The core pipes the prompt on stdin ("-"); it must not be read from disk.
+test "$prompt" = "-"
+prompt_text="$(cat)"
+test "$prompt_text" = "$FAKE_PROMPT"
+echo "OpenAI Codex v0.0.0 (fake)"
+echo "--------"
+echo "user"
+printf '%s\n' "$prompt_text"
+echo "2026-12-16T00:00:00Z ERROR: fake agent diagnostic line"
+printf 'agent=%s\n' "$agent" >> remediation.txt
+exit "${FAKE_AGENT_EXIT:-0}"
 SH
 chmod +x "$bin_dir/fake-agent.sh"
 
-cd "$repo"
-git init -q
-git config user.name "reachable-test"
-git config user.email "reachable-test@example.com"
-printf 'initial\n' > README.md
-git add README.md
-git commit -qm "initial"
-git switch -c reachable-test -q
+sanitizer="$ROOT/scripts/sanitize-agent-log.py"
+test -f "$sanitizer"
 
-PATH="$bin_dir:$PATH" \
-  REACHABLE_AGENT_TIMEOUT_SEC=' "not-a-number" ' \
-  REACHABLE_MAX_BATCHES=' "1" ' \
-  REACHABLE_RESCAN_STRATEGY=' "EACH_BATCH" ' \
-  REACHABLE_SIGNAL_TYPES=' "ALL" ' \
-  REACHABLE_PROMPT_PROFILE=' "BALANCED" ' \
-  REACHABLE_REMEDIATION_BRANCH="reachable-test" \
-  REACHABLE_AGENT="codex" \
-  REACHABLE_AGENT_RUNNER="$bin_dir/fake-agent.sh" \
-  REACHABLE_STAGE_PATHS_PY="$ROOT/scripts/stage-paths.py" \
-  bash "$ROOT/scripts/remediation-core.sh" > "$tmpdir/core.out" 2> "$tmpdir/core.err"
+# run_case NAME AGENT_EXIT CLEAN_AFTER_SCANS MAX_BATCHES [SCAN_EXIT]
+# Leaves the repo in $tmpdir/NAME/repo, output in core.out/core.err, and the
+# core's exit status in $tmpdir/NAME/status.
+run_case() {
+  local name="$1" agent_exit="$2" clean_after="$3" max_batches="$4" scan_exit="${5:-}"
+  local dir="$tmpdir/$name" status=0
+  mkdir -p "$dir/repo"
+  (
+    cd "$dir/repo"
+    git init -q
+    git config user.name "reachable-test"
+    git config user.email "reachable-test@example.com"
+    printf 'initial\n' > README.md
+    git add README.md
+    git commit -qm "initial"
+    git switch -c reachable-test -q
+  )
+  (
+    cd "$dir/repo"
+    PATH="$bin_dir:$PATH" \
+      FAKE_PROMPT="$PROMPT_MARKER" \
+      FAKE_AGENT_EXIT="$agent_exit" \
+      FAKE_CLEAN_AFTER_SCANS="$clean_after" \
+      FAKE_SCAN_EXIT="$scan_exit" \
+      REACHABLE_AGENT_TIMEOUT_SEC=' "not-a-number" ' \
+      REACHABLE_MAX_BATCHES=" \"$max_batches\" " \
+      REACHABLE_RESCAN_STRATEGY=' "EACH_BATCH" ' \
+      REACHABLE_SIGNAL_TYPES=' "ALL" ' \
+      REACHABLE_REMEDIATION_BRANCH="reachable-test" \
+      REACHABLE_AGENT="codex" \
+      REACHABLE_AGENT_RUNNER="$bin_dir/fake-agent.sh" \
+      REACHABLE_STAGE_PATHS_PY="$ROOT/scripts/stage-paths.py" \
+      REACHABLE_SANITIZE_AGENT_LOG_PY="$sanitizer" \
+      RUNNER_TEMP="$dir" \
+      bash "$ROOT/scripts/remediation-core.sh" > "$dir/core.out" 2> "$dir/core.err"
+  ) || status=$?
+  echo "$status" > "$dir/status"
+}
 
-grep -q "REACHABLE_AGENT_TIMEOUT_SEC was invalid; defaulting to 1800." "$tmpdir/core.err"
-grep -q "Reachable agent timeout for this batch: 1800s" "$tmpdir/core.out"
-test ! -e "$repo/.reachable/remediation-bundle/prompt.md"
-test ! -e "$repo/.reachable/remediation-bundle/bundle.json"
-git log --oneline -1 | grep -q "fix: reachable remediation"
-git show --name-only --oneline -1 | grep -q "remediation.txt"
+fail() {
+  local name="$1"; shift
+  echo "FAIL [$name]: $*" >&2
+  echo "--- stdout" >&2; cat "$tmpdir/$name/core.out" >&2
+  echo "--- stderr" >&2; cat "$tmpdir/$name/core.err" >&2
+  exit 1
+}
 
-echo "remediation-core sanitizer smoke ok"
+# The prompt must never appear in what the job prints (stdout + stderr).
+assert_prompt_private() {
+  local name="$1" log="$tmpdir/$1/repo/.reachable/private-agent-logs/agent-batch-1.log"
+  if cat "$tmpdir/$name/core.out" "$tmpdir/$name/core.err" | grep -qF "PRIVATE-PROMPT-7f3a"; then
+    fail "$name" "prompt text reached the job log"
+  fi
+  grep -qF "$PROMPT_MARKER" "$log" || fail "$name" "prompt missing from the private agent log"
+  grep -q "OpenAI Codex v0.0.0 (fake)" "$tmpdir/$name/core.out" && fail "$name" "agent output reached the job log"
+  return 0
+}
+
+batches_run() { grep -c "^== Reachable remediation batch" "$tmpdir/$1/core.out" || true; }
+
+# 1. Agent exit 0; the first rescan leaves nothing actionable: one batch, stop.
+run_case clean1 0 1 3
+[ "$(cat "$tmpdir/clean1/status")" = 0 ] || fail clean1 "exit $(cat "$tmpdir/clean1/status")"
+[ "$(batches_run clean1)" = 1 ] || fail clean1 "ran $(batches_run clean1) batches, want 1"
+grep -q "Reachable agent batch 1: exit 0 (agent log kept private)" "$tmpdir/clean1/core.out" || fail clean1 "no status line"
+grep -q "nothing actionable left (reachctl scan --fail-on any exit 0); stopping batch loop." "$tmpdir/clean1/core.out" || fail clean1 "no stop line"
+grep -q "REACHABLE_AGENT_TIMEOUT_SEC was invalid; defaulting to 1800." "$tmpdir/clean1/core.err" || fail clean1 "timeout not sanitized"
+grep -q "Reachable agent timeout for this batch: 1800s" "$tmpdir/clean1/core.out" || fail clean1 "timeout line"
+grep -q -- "--branch reachable-test" "$tmpdir/clean1/repo/scan-args.log" || fail clean1 "scan branch"
+test ! -e "$tmpdir/clean1/repo/.reachable/remediation-bundle/prompt.md" || fail clean1 "bundle not cleaned"
+assert_prompt_private clean1
+(
+  cd "$tmpdir/clean1/repo"
+  git log --oneline -1 | grep -q "fix: reachable remediation"
+  git show --name-only --oneline -1 | grep -q "remediation.txt"
+  # The private agent log is never committed.
+  ! git show --name-only --oneline -1 | grep -q "private-agent-logs"
+) || fail clean1 "remediation commit wrong"
+
+# 2. Findings remain after batch 1 (exit 2), clean after batch 2: two batches.
+run_case clean2 0 2 3
+[ "$(cat "$tmpdir/clean2/status")" = 0 ] || fail clean2 "exit $(cat "$tmpdir/clean2/status")"
+[ "$(batches_run clean2)" = 2 ] || fail clean2 "ran $(batches_run clean2) batches, want 2"
+grep -q "Reachable rescan after batch 1: actionable findings remain (reachctl scan --fail-on any exit 2)." "$tmpdir/clean2/core.out" || fail clean2 "no remain line"
+test -f "$tmpdir/clean2/repo/.reachable/private-agent-logs/agent-batch-2.log" || fail clean2 "no batch-2 log"
+assert_prompt_private clean2
+
+# 3. Never clean: the loop is bounded by REACHABLE_MAX_BATCHES.
+run_case bounded 0 99 2
+[ "$(cat "$tmpdir/bounded/status")" = 0 ] || fail bounded "exit $(cat "$tmpdir/bounded/status")"
+[ "$(batches_run bounded)" = 2 ] || fail bounded "ran $(batches_run bounded) batches, want 2"
+
+# 4. Agent exit 3: the job fails with 3 and prints only a redacted tail.
+run_case agentfail 3 1 3
+[ "$(cat "$tmpdir/agentfail/status")" = 3 ] || fail agentfail "exit $(cat "$tmpdir/agentfail/status"), want 3"
+grep -q "Reachable agent batch 1: exit 3 (agent log kept private)" "$tmpdir/agentfail/core.out" || fail agentfail "no status line"
+grep -q "\[prompt redacted\]" "$tmpdir/agentfail/core.err" || fail agentfail "no redacted tail"
+grep -q "ERROR: fake agent diagnostic line" "$tmpdir/agentfail/core.err" || fail agentfail "tail lost the diagnostic"
+[ "$(batches_run agentfail)" = 1 ] || fail agentfail "kept going after the agent failed"
+assert_prompt_private agentfail
+
+# 5. Rescan error (exit 1) fails the job; it is not read as "clean".
+run_case scanerr 0 1 3 1
+[ "$(cat "$tmpdir/scanerr/status")" = 1 ] || fail scanerr "exit $(cat "$tmpdir/scanerr/status"), want 1"
+grep -q "Reachable rescan after batch 1 failed (reachctl scan exit 1)." "$tmpdir/scanerr/core.err" || fail scanerr "no failure line"
+
+echo "remediation-core sanitizer smoke ok (5 cases)"

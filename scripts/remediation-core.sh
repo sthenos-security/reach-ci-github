@@ -113,7 +113,7 @@ for batch in $(seq 1 "$max_batches"); do
     --agent "${REACHABLE_AGENT}" \
     --mode branch \
     --branch-name "$branch" \
-    "${signal_args[@]}" | tee "$bundle_log"
+    ${signal_args[@]+"${signal_args[@]}"} | tee "$bundle_log"
 
   if [ ! -f .reachable/remediation-bundle/prompt.md ]; then
     echo "No remediation bundle was produced; stopping batch loop."
@@ -138,13 +138,29 @@ for batch in $(seq 1 "$max_batches"); do
     exit 1
   fi
 
+  # The agent's output stays out of the job log. Coding agents echo their
+  # input, so the job log would carry the private remediation prompt that the
+  # bundle says must never be published (public repos have public job logs).
+  # The full log goes to the private agent-log dir, which is never uploaded
+  # or committed; on failure only a prompt-redacted tail is printed.
+  agent_log_dir="${REACHABLE_AGENT_LOG_DIR:-.reachable/private-agent-logs}"
+  mkdir -p "$agent_log_dir"
+  agent_log="${agent_log_dir}/agent-batch-${batch}.log"
+  agent_status=0
   run_with_timeout "$agent_timeout_sec" \
     bash -c 'reachctl remediate . --emit-prompt --run-id "$1" | "$2" "$3" -' \
-    _ "$run_id" "$agent_runner" "${REACHABLE_AGENT}"
+    _ "$run_id" "$agent_runner" "${REACHABLE_AGENT}" > "$agent_log" 2>&1 || agent_status=$?
+  echo "Reachable agent batch ${batch}: exit ${agent_status} (agent log kept private)"
+  if [ "$agent_status" -ne 0 ]; then
+    echo "Reachable agent failed; prompt-redacted tail of its log:" >&2
+    python3 "${REACHABLE_SANITIZE_AGENT_LOG_PY:?REACHABLE_SANITIZE_AGENT_LOG_PY is required}" "$agent_log" >&2 || true
+    exit "$agent_status"
+  fi
 
   reachctl remediate . --output-dir .reachable/remediation-bundle --cleanup || true
 
   if [ "$rescan_strategy" = "each_batch" ]; then
+    rescan_status=0
     # Intermediate proof only. A campaign_attempt measures a half-fixed
     # tree -- some findings closed, others mid-edit -- which is a true
     # statement about nothing, so it must never publish
@@ -156,7 +172,27 @@ for batch in $(seq 1 "$max_batches"); do
     # older reachctl that does not know about roles still honours it.
     REACHABLE_SCAN_ROLE=campaign_attempt \
     REACHABLE_REMEDIATION_RUN_ID="${REACHABLE_REMEDIATION_RUN_ID:-}" \
-      reachctl scan . --ci --no-publish --branch "$branch" --commit "$(git rev-parse HEAD)" --no-dashboard
+      reachctl scan . --ci --no-publish --fail-on any --branch "$branch" --commit "$(git rev-parse HEAD)" --no-dashboard || rescan_status=$?
+    # The stop signal is reachctl's own exit code (0 pass, 1 scan error,
+    # 2 findings at the threshold), never the printed banner. --fail-on any
+    # counts every row that is not NOT_REACHABLE, not NON_PROD and not settled
+    # as not exploitable: a superset of ACTION REQUIRED, so the loop never
+    # stops while action-required rows remain. reachctl has no exit mode equal
+    # to ACTION REQUIRED, and the bundle's selected_rule_count does not fall as
+    # findings are fixed, so neither can be the stop signal.
+    case "$rescan_status" in
+      0)
+        echo "Reachable rescan after batch ${batch}: nothing actionable left (reachctl scan --fail-on any exit 0); stopping batch loop."
+        break
+        ;;
+      2)
+        echo "Reachable rescan after batch ${batch}: actionable findings remain (reachctl scan --fail-on any exit 2)."
+        ;;
+      *)
+        echo "Reachable rescan after batch ${batch} failed (reachctl scan exit ${rescan_status})." >&2
+        exit "$rescan_status"
+        ;;
+    esac
   fi
 done
 

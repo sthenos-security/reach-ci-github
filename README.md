@@ -230,6 +230,40 @@ They use latest-by-default Reachable installation, `fresh_scan=true`, and
 proof scan, and PR wiring quickly. A production repository should increase
 batches only when it wants the workflow to address a larger queue in one run.
 
+### Remediation loop (`remediation-core.sh`)
+
+Each batch: `reachctl remediate --context ci` writes the private bundle and
+prints a run id; `reachctl remediate --emit-prompt --run-id <id>` pipes the
+prompt from remediation.db straight into the coding agent; the bundle is
+cleaned up; with `each_batch` the tree is rescanned.
+
+**The agent's output never reaches the job log.** Codex and Claude Code echo
+their input, so printing their output would publish the private remediation
+prompt (job logs of public projects are public). The full agent output goes to
+`$REACHABLE_AGENT_LOG_DIR/agent-batch-N.log` (default
+`.reachable/private-agent-logs/`, never uploaded and never committed). The job
+log gets one line per batch: `Reachable agent batch N: exit S (agent log kept
+private)`. When the agent exits non-zero, the job prints the last 80 lines of
+that log with the prompt replaced by `[prompt redacted]` (the
+`sanitize-agent-log.py` helper, set by `REACHABLE_SANITIZE_AGENT_LOG_PY`) to
+stderr, and the job fails with the agent's exit status.
+
+**The loop stops when the rescan leaves nothing actionable.** The per-batch
+rescan runs with `--fail-on any`, and the loop reads reachctl's exit code, not
+its printed banner: `0` means no actionable finding is left, so no further
+batch runs; `2` means findings remain, so the next batch runs (up to
+`REACHABLE_MAX_BATCHES`); any other code is a scan error and fails the job.
+`--fail-on any` counts every row that is not `NOT_REACHABLE`, not `NON_PROD`
+and not settled as not exploitable, which is a superset of the banner's
+`ACTION REQUIRED`: the loop never stops while action-required rows remain,
+but it may run one more batch when only triage or config rows are left.
+reachctl has no `--fail-on` mode or stored count that equals `ACTION REQUIRED`
+exactly, and the bundle's `selected_rule_count` does not fall as findings are
+fixed (it stayed 14 in all three passes of a run whose rescan printed
+`ACTION REQUIRED 0`), so neither can serve as the stop signal. With
+`final_only` there is no per-batch rescan, so all `REACHABLE_MAX_BATCHES`
+batches run.
+
 ## CI Agent Trust Model
 
 The Codex, Claude, and GitHub Copilot lanes are reference CI integrations for
