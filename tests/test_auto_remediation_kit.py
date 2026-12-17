@@ -328,6 +328,109 @@ class PagesPublishTests(unittest.TestCase):
         self.assertEqual(self._step_if("Upload Reachable artifacts"), "if: always()")
 
 
+def _push_step_script(text: str) -> str:
+    """The `run:` body of a "Push remediation branch" step, dedented as the runner sees it."""
+    step = text[text.index("- name: Push remediation branch"):]
+    body = step[step.index("run: |\n") + len("run: |\n"):]
+    body = body[: body.index("\n\n")] + "\n"
+    return textwrap.dedent(body)
+
+
+class PushRemediationBranchTests(unittest.TestCase):
+    """The base branch can move while the run works (reach-testbed-github-go run
+    49933256895: main gained a workflow-file commit, and GitHub refused the
+    GITHUB_TOKEN push of a branch cut from the old main). The push step replays
+    the remediation commit on the current base, fails by name on a conflict, and
+    refuses a branch that changes .github/workflows/."""
+
+    def _git(self, cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def _commit(self, cwd: Path, files: dict[str, str], message: str) -> None:
+        for name, content in files.items():
+            path = cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        self._git(cwd, "add", "-A")
+        self._git(cwd, "commit", "-qm", message)
+
+    def _scenario(self, base_change: dict[str, str] | None, fix: dict[str, str]):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)], check=False)
+        origin, seed, work = tmp / "origin.git", tmp / "seed", tmp / "work"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        subprocess.run(["git", "clone", "-q", f"file://{origin}", str(seed)], check=True, capture_output=True)
+        self._git(seed, "config", "user.name", "t")
+        self._git(seed, "config", "user.email", "t@example.com")
+        self._commit(seed, {"app.go": "package app\n", ".github/workflows/ci.yml": "uses: kit@v1.2.0\n"}, "initial")
+        self._git(seed, "push", "-q", "origin", "HEAD:main")
+        # The run: a depth-1 checkout, then the remediation commit on a new branch.
+        subprocess.run(["git", "clone", "-q", "--depth=1", "-b", "main", f"file://{origin}", str(work)], check=True, capture_output=True)
+        self._git(work, "config", "user.name", "reachable-remediation-bot")
+        self._git(work, "config", "user.email", "bot@example.com")
+        self._git(work, "switch", "-qc", "reachable-remediate-test")
+        self._commit(work, fix, "fix: reachable remediation")
+        if base_change is not None:
+            # Main moves while the run works.
+            self._commit(seed, base_change, "ci: bump toolkit")
+            self._git(seed, "push", "-q", "origin", "HEAD:main")
+        env_file = tmp / "github_env"
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            "HOME": str(tmp),
+            "GITHUB_ENV": str(env_file),
+            "REACHABLE_REMEDIATION_COMMITTED": "true",
+            "REACHABLE_REMEDIATION_BRANCH": "reachable-remediate-test",
+            "REACHABLE_BASE_BRANCH": "main",
+        }
+        proc = subprocess.run(
+            ["bash", "-c", _push_step_script(WORKFLOW)], cwd=work, env=env, capture_output=True, text=True, check=False
+        )
+        return proc, origin, seed, env_file
+
+    def test_both_entrypoints_run_the_same_push_step(self) -> None:
+        self.assertEqual(_push_step_script(WORKFLOW), _push_step_script(ROOT_ACTION))
+        self.assertIn("REACHABLE_BASE_BRANCH: ${{ inputs.target_branch }}", WORKFLOW)
+        self.assertIn("REACHABLE_BASE_BRANCH: ${{ env.REACHABLE_TARGET_BRANCH }}", ROOT_ACTION)
+
+    def test_base_moved_with_a_workflow_change_rebases_and_pushes(self) -> None:
+        proc, origin, seed, env_file = self._scenario(
+            {".github/workflows/ci.yml": "uses: kit@v1.2.1\n"}, {"app.go": "package app // fixed\n"}
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Base branch main moved during the run", proc.stdout)
+        main_sha = self._git(origin, "rev-parse", "main")
+        self.assertEqual(self._git(origin, "rev-parse", "reachable-remediate-test~1"), main_sha)
+        self.assertEqual(self._git(origin, "diff", "--name-only", "main", "reachable-remediate-test"), "app.go")
+        self.assertIn("REACHABLE_BRANCH_PUSHED=true", env_file.read_text(encoding="utf-8"))
+
+    def test_base_unchanged_pushes_without_rebase(self) -> None:
+        proc, origin, _, _ = self._scenario(None, {"app.go": "package app // fixed\n"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("moved during the run", proc.stdout)
+        self.assertEqual(self._git(origin, "diff", "--name-only", "main", "reachable-remediate-test"), "app.go")
+
+    def test_conflict_with_the_moved_base_fails_by_name(self) -> None:
+        proc, origin, _, env_file = self._scenario(
+            {"app.go": "package app // changed on main\n"}, {"app.go": "package app // fixed\n"}
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(
+            "ERROR: base branch main moved during the run and the remediation commit conflicts with it in: app.go",
+            proc.stderr,
+        )
+        self.assertNotIn("reachable-remediate-test", self._git(origin, "branch", "--list"))
+        self.assertNotIn("REACHABLE_BRANCH_PUSHED=true", env_file.read_text(encoding="utf-8"))
+
+    def test_a_branch_that_changes_workflow_files_is_refused_by_name(self) -> None:
+        proc, origin, _, _ = self._scenario(None, {".github/workflows/ci.yml": "uses: kit@evil\n"})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("ERROR: the remediation branch changes workflow files (.github/workflows/ci.yml)", proc.stderr)
+        self.assertNotIn("reachable-remediate-test", self._git(origin, "branch", "--list"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

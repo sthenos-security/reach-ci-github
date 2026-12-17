@@ -586,12 +586,41 @@ runs:
     - name: Push remediation branch
       if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate == 'true' && inputs.rescan_only != 'true' }}
       shell: bash
+      env:
+        REACHABLE_BASE_BRANCH: ${{ env.REACHABLE_TARGET_BRANCH }}
       run: |
         set -euo pipefail
         echo "REACHABLE_BRANCH_PUSHED=false" >> "$GITHUB_ENV"
         if [ "${REACHABLE_REMEDIATION_COMMITTED:-false}" != "true" ]; then
           echo "No remediation commit to push."
           exit 0
+        fi
+        base="${REACHABLE_BASE_BRANCH:?REACHABLE_BASE_BRANCH is required}"
+        # remediation-core makes exactly one commit on top of the checkout.
+        if [ "$(git log -1 --format=%s HEAD)" != "fix: reachable remediation" ]; then
+          echo "ERROR: HEAD is not the remediation commit; refusing to rebase or push." >&2
+          exit 1
+        fi
+        checkout_sha="$(git rev-parse HEAD~1)"
+        # The base can move while the run works. Pushed as is, the branch would undo
+        # the base's newer commits, and when those touch .github/workflows/ GitHub
+        # refuses the GITHUB_TOKEN push. Replay the remediation commit on the current
+        # base first.
+        git fetch --no-tags --depth=1 origin "+refs/heads/${base}:refs/remotes/origin/${base}"
+        base_sha="$(git rev-parse "refs/remotes/origin/${base}")"
+        if [ "$base_sha" != "$checkout_sha" ]; then
+          echo "Base branch ${base} moved during the run (${checkout_sha:0:12} -> ${base_sha:0:12}); rebasing the remediation commit onto it."
+          if ! git rebase --onto "$base_sha" "$checkout_sha" >/dev/null 2>&1; then
+            conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            git rebase --abort >/dev/null 2>&1 || true
+            echo "ERROR: base branch ${base} moved during the run and the remediation commit conflicts with it in: ${conflicts:-unknown files}; rerun on the new ${base}." >&2
+            exit 1
+          fi
+        fi
+        workflow_changes="$(git diff --name-only "$base_sha" HEAD -- .github/workflows | tr '\n' ' ')"
+        if [ -n "$workflow_changes" ]; then
+          echo "ERROR: the remediation branch changes workflow files (${workflow_changes% }); GITHUB_TOKEN cannot push .github/workflows/ changes, so the branch is not pushed." >&2
+          exit 1
         fi
         git push origin "${REACHABLE_REMEDIATION_BRANCH}"
         echo "REACHABLE_BRANCH_PUSHED=true" >> "$GITHUB_ENV"

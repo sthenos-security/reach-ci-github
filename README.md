@@ -264,6 +264,18 @@ fixed (it stayed 14 in all three passes of a run whose rescan printed
 `final_only` there is no per-batch rescan, so all `REACHABLE_MAX_BATCHES`
 batches run.
 
+**The push replays the fix on the current base.** The base branch can move
+while the run works. A branch cut from the old base then reverts the base's
+newer commits, and when those touch `.github/workflows/` GitHub refuses the
+`GITHUB_TOKEN` push ("refusing to allow a GitHub App to create or update
+workflow"). Before pushing, the push step fetches the base branch; if it moved
+since checkout, it rebases the one remediation commit onto it. A conflict fails
+the job with one line naming the base and the conflicting files, and nothing is
+pushed. After that, if the branch still differs from the base in any
+`.github/workflows/` file, the job fails with a line naming those files instead
+of a push error. The proof scan measured the tree before the rebase; the pushed
+branch also carries the base's newer commits.
+
 ## CI Agent Trust Model
 
 The Codex, Claude, and GitHub Copilot lanes are reference CI integrations for
