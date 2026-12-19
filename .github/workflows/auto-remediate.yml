@@ -381,6 +381,7 @@ jobs:
           git config user.email "security@sthenos.com"
           git switch -c "$branch"
           echo "REACHABLE_REMEDIATION_BRANCH=$branch" >> "$GITHUB_ENV"
+          echo "REACHABLE_CHECKOUT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "Reachable remediation branch: $branch"
 
       - name: Install selected coding agent
@@ -456,6 +457,33 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
+
+      # Every run keeps the code the agent left, pass or fail, and builds it before the
+      # proof scan (reach-core REMEDIATION-FIX-INSTRUCTION.md §13.3: build before publish).
+      - name: Keep the patch and build the fixed app
+        if: ${{ always() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only && env.REACHABLE_CHECKOUT_SHA != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=.reachable/ci-artifacts
+          mkdir -p "$out"
+          git diff --binary "${REACHABLE_CHECKOUT_SHA}" -- . ':(exclude).reachable' > "$out/remediation.patch"
+          git status --porcelain --untracked-files=all -- . ':(exclude).reachable' > "$out/remediation.status"
+          echo "patch: $(grep -c '^diff --git' "$out/remediation.patch" || true) file(s) changed; new files listed in remediation.status"
+          build_log="$out/build.log"
+          if [ -f go.mod ]; then
+            echo "build: go build ./..."
+            timeout 600 go build ./... > "$build_log" 2>&1 || { cat "$build_log"; echo "::error::the fixed app does not build (go build ./...)"; exit 1; }
+          elif [ -f package.json ] && node -e 'process.exit(require("./package.json").scripts?.build ? 0 : 1)'; then
+            echo "build: npm ci && npm run build"
+            { timeout 600 npm ci && timeout 600 npm run build; } > "$build_log" 2>&1 || { cat "$build_log"; echo "::error::the fixed app does not build (npm run build)"; exit 1; }
+          elif git ls-files '*.py' | grep -q .; then
+            echo "build: python3 -m compileall"
+            timeout 300 python3 -m compileall -q . > "$build_log" 2>&1 || { cat "$build_log"; echo "::error::the fixed app does not compile (python3 -m compileall)"; exit 1; }
+          else
+            echo "build: no Go module, no npm build script, no Python files: nothing to build" | tee "$build_log"
+          fi
+          echo "build: ok"
 
       - name: Dispatch Copilot remediation tasks
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE == 'copilot-github' && inputs.remediate && !inputs.rescan_only }}
