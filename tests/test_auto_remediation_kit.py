@@ -199,6 +199,28 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("publish_pages", ROOT_ACTION)
 
 
+class MarketplaceSourceRefTests(unittest.TestCase):
+    def test_source_ref_is_optional_and_the_default_installs_the_released_wheel(self) -> None:
+        import re
+
+        for name in ("reachable_source_ref", "reach_core_token"):
+            match = re.search(rf"\n  {name}:\n((?:    .*\n)+)", ROOT_ACTION)
+            self.assertIsNotNone(match, name)
+            self.assertIn("required: false", match.group(1))
+            self.assertIn('default: ""', match.group(1))
+        self.assertIn("source-ref: ${{ inputs.reachable_source_ref }}", ROOT_ACTION)
+        self.assertIn("source-token: ${{ inputs.reach_core_token }}", ROOT_ACTION)
+        source_step = SETUP_ACTION.split("- name: Install Reachable FROM SOURCE\n", 1)[1].split("\n", 1)[0]
+        wheel_step = SETUP_ACTION.split("- name: Install Reachable\n", 1)[1].split("\n", 1)[0]
+        self.assertEqual(source_step.strip(), "if: ${{ inputs.source-ref != '' }}")
+        self.assertEqual(wheel_step.strip(), "if: ${{ inputs.source-ref == '' }}")
+
+    def test_source_install_without_a_token_fails_by_name(self) -> None:
+        self.assertIn("neither source-token nor REACH_CORE_TOKEN is set", SETUP_ACTION)
+        self.assertIn('echo "::add-mask::${SOURCE_TOKEN}"', SETUP_ACTION)
+        self.assertIn("--max-time 60", SETUP_ACTION)
+
+
 class SetupCacheAndInstallTests(unittest.TestCase):
     def test_cache_is_keyed_on_the_resolved_version_and_saved_only_on_a_miss(self) -> None:
         key = "key: reachable-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}"

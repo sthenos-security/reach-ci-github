@@ -106,6 +106,8 @@ runs:
           exit 2
         fi
         SOURCE_TOKEN="${SOURCE_TOKEN:-${REACH_CORE_TOKEN}}"
+        # REACH_CORE_TOKEN may come from a plain env, not a secret: mask it either way.
+        echo "::add-mask::${SOURCE_TOKEN}"
         curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 \
           -H "Authorization: token ${SOURCE_TOKEN}" \
           "https://raw.githubusercontent.com/sthenos-security/reach-core/${SOURCE_REF}/scripts/ci-preflight.sh" \
