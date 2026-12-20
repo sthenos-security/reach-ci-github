@@ -101,6 +101,18 @@ inputs:
     description: Optional candidate distribution base URL containing latest.json and wheel assets.
     required: false
     default: ""
+  reachable_source_ref:
+    description: >-
+      Optional. reach-core ref (branch/tag/SHA) to install FROM SOURCE through
+      setup-reachable's source-ref (reach-core scripts/ci-preflight.sh --mode
+      source), skipping install.sh. Empty (default) keeps the released wheel.
+      Needs reach_core_token (reach-core is private).
+    required: false
+    default: ""
+  reach_core_token:
+    description: Credential for the private reach-core clone. Used only with reachable_source_ref.
+    required: false
+    default: ""
   openai_api_key:
     description: OpenAI key used for openai-gpt or openai-codex lanes.
     required: false
@@ -350,6 +362,8 @@ runs:
       with:
         dist-base-url: ${{ inputs.reachable_dist_base_url }}
         fresh-scan: ${{ inputs.fresh_scan }}
+        source-ref: ${{ inputs.reachable_source_ref }}
+        source-token: ${{ inputs.reach_core_token }}
         # Probe the AI key before any scan whenever this run uses AI.
         agent: ${{ (env.REACHABLE_AGENT == 'claude' || env.REACHABLE_AGENT == 'codex') && (env.REACHABLE_REQUIRE_AI == 'true' || env.REACHABLE_REMEDIATE_ENABLED == 'true') && env.REACHABLE_AGENT || '' }}
 

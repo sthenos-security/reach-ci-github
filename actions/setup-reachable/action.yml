@@ -99,13 +99,20 @@ runs:
         # logic duplicated here. ci-preflight.sh's own --ref/--token path
         # does the actual reach-core clone.
         preflight="${RUNNER_TEMP:-/tmp}/ci-preflight.sh"
-        auth_header=()
-        if [ -n "${SOURCE_TOKEN}" ]; then
-          auth_header=(-H "Authorization: token ${SOURCE_TOKEN}")
+        # reach-core is private: a source ref without a token cannot be read.
+        # Say so here, by name, instead of a bare 404 from the fetch below.
+        if [ -z "${SOURCE_TOKEN}" ] && [ -z "${REACH_CORE_TOKEN:-}" ]; then
+          echo "::error::source-ref=${SOURCE_REF} but neither source-token nor REACH_CORE_TOKEN is set. reach-core is private; pass the token, or clear source-ref to install the released wheel." >&2
+          exit 2
         fi
-        curl -fsSL "${auth_header[@]}" \
+        SOURCE_TOKEN="${SOURCE_TOKEN:-${REACH_CORE_TOKEN}}"
+        curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 \
+          -H "Authorization: token ${SOURCE_TOKEN}" \
           "https://raw.githubusercontent.com/sthenos-security/reach-core/${SOURCE_REF}/scripts/ci-preflight.sh" \
-          -o "$preflight"
+          -o "$preflight" || {
+          echo "::error::could not fetch scripts/ci-preflight.sh at reach-core ref ${SOURCE_REF}. Check that the ref exists and the token can read reach-core." >&2
+          exit 2
+        }
         chmod +x "$preflight"
         agent_flag=()
         case "${AGENT}" in
