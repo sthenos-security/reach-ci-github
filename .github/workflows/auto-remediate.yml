@@ -450,6 +450,7 @@ jobs:
           done
 
       - name: Remediate and verify
+        id: remediate
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only }}
         uses: sthenos-security/reach-ci-github/actions/remediation-core@v1.2.3
         env:
@@ -460,8 +461,41 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
 
-      # Every run keeps the code the agent left, pass or fail, and builds it before the
-      # proof scan (reach-core REMEDIATION-FIX-INSTRUCTION.md §13.3: build before publish;
+      # Every run keeps the code the agent left, pass or fail, before the build and the
+      # final proof scan (Go run 50543937142: the proof scan failed and the fix commit was
+      # lost with the runner). Runs whenever the remediation ran, even if it failed. The
+      # patch is the repo's own code and goes to .reachable/ci-artifacts, uploaded on every
+      # repo by "Upload Reachable artifacts"; nothing here pushes. Same body as
+      # scripts/keep-remediation-patch.sh (the Marketplace action's step).
+      - name: Keep the remediation patch
+        id: keep-patch
+        if: ${{ always() && (steps.remediate.outcome == 'success' || steps.remediate.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${REACHABLE_CHECKOUT_SHA:-}"
+          if [ -z "$base" ]; then
+            echo "::error::Keep the remediation patch: REACHABLE_CHECKOUT_SHA is empty, so there is no baseline to diff against; no patch was made" >&2
+            exit 1
+          fi
+          out=.reachable/ci-artifacts
+          mkdir -p "$out"
+          if ! git diff --binary "$base" -- . ':(exclude).reachable' > "$out/remediation.patch"; then
+            echo "::error::Keep the remediation patch: git diff against ${base:0:12} failed; no patch was made" >&2
+            exit 1
+          fi
+          if ! git status --porcelain --untracked-files=all -- . ':(exclude).reachable' > "$out/remediation.status"; then
+            echo "::error::Keep the remediation patch: git status failed; remediation.status was not written" >&2
+            exit 1
+          fi
+          changed="$(grep -c '^diff --git' "$out/remediation.patch" || true)"
+          if [ "${REACHABLE_REMEDIATION_COMMITTED:-false}" = "true" ] && [ "$changed" -eq 0 ]; then
+            echo "::error::Keep the remediation patch: the remediation commit exists but the patch against ${base:0:12} is empty" >&2
+            exit 1
+          fi
+          echo "patch: ${changed} file(s) changed against ${base:0:12} (remediation.patch); uncommitted and new files listed in remediation.status"
+
+      # Build the fixed app before the proof scan (reach-core REMEDIATION-FIX-INSTRUCTION.md §13.3: build before publish;
       # REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6: the build runs in CI
       # only and comes in through --finalize-ci).
       # The build log is the customer's code output and may hold secrets: it goes to a
@@ -471,17 +505,12 @@ jobs:
       # outcomes" still run, and "Stop on a broken build" fails the job before any push.
       # Outputs: build_status = passed | failed | "" (no build ran: unverifiable, never
       # passed); build_log = the private log path.
-      - name: Keep the patch and build the fixed app
+      - name: Build the fixed app
         id: build-fixed-app
         if: ${{ always() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only && env.REACHABLE_CHECKOUT_SHA != '' }}
         shell: bash
         run: |
           set -euo pipefail
-          out=.reachable/ci-artifacts
-          mkdir -p "$out"
-          git diff --binary "${REACHABLE_CHECKOUT_SHA}" -- . ':(exclude).reachable' > "$out/remediation.patch"
-          git status --porcelain --untracked-files=all -- . ':(exclude).reachable' > "$out/remediation.status"
-          echo "patch: $(grep -c '^diff --git' "$out/remediation.patch" || true) file(s) changed; new files listed in remediation.status"
           private_dir=.reachable/private-build
           mkdir -p "$private_dir"
           build_log="$private_dir/build.log"
@@ -617,6 +646,7 @@ jobs:
       # Runs when the proof scan ran, pass or fail (its --fail-on exit is not a
       # reason to lose the outcomes).
       - name: Record finding outcomes
+        id: record-outcomes
         if: ${{ !cancelled() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only && (steps.final-proof-scan.outcome == 'success' || steps.final-proof-scan.outcome == 'failure') }}
         shell: bash
         env:
@@ -666,13 +696,38 @@ jobs:
               ;;
           esac
 
+      # The run's repo.db, for scoring a run from the database, pass or fail. Same rule as the
+      # private outcome export: it holds the customer's findings, so it stays outside
+      # .reachable/ci-artifacts and is uploaded only from a private repository. Runs when the
+      # remediation ran; if no repo.db can be found the step fails by name.
+      - name: Keep repo.db for the private record
+        id: keep-repo-db
+        if: ${{ !cancelled() && github.event.repository.private == true && (steps.remediate.outcome == 'success' || steps.remediate.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .reachable/private-outcomes
+          if ! repo_db="$(python -c 'from reachable.ci.proof_page import find_latest_repo_db; print(find_latest_repo_db())')"; then
+            echo "::error::Keep repo.db: find_latest_repo_db found no repo.db for this run; the private record has no database" >&2
+            exit 1
+          fi
+          if ! cp "$repo_db" .reachable/private-outcomes/repo.db; then
+            echo "::error::Keep repo.db: could not copy ${repo_db} into .reachable/private-outcomes" >&2
+            exit 1
+          fi
+          echo "repo.db kept for the private record (.reachable/private-outcomes/repo.db, uploaded from private repos only)"
+
+      # Uploads whatever the record step and the repo.db step wrote; a step that ran and
+      # succeeded left its file there; if neither file is there, the upload fails.
       - name: Upload private outcome export
-        if: ${{ !cancelled() && github.event.repository.private == true && hashFiles('.reachable/private-outcomes/outcomes.json') != '' }}
+        if: ${{ !cancelled() && github.event.repository.private == true && (steps.record-outcomes.outcome == 'success' || steps.keep-repo-db.outcome == 'success') }}
         uses: actions/upload-artifact@v5
         with:
           name: reachable-private-outcomes
-          if-no-files-found: ignore
-          path: .reachable/private-outcomes/outcomes.json
+          if-no-files-found: error
+          path: |
+            .reachable/private-outcomes/outcomes.json
+            .reachable/private-outcomes/repo.db
 
       - name: Upload private build log
         if: ${{ !cancelled() && github.event.repository.private == true && steps.build-fixed-app.outputs.build_log != '' }}

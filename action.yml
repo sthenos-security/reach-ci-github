@@ -437,6 +437,7 @@ runs:
         git config user.email "security@sthenos.com"
         git switch -c "$branch"
         echo "REACHABLE_REMEDIATION_BRANCH=$branch" >> "$GITHUB_ENV"
+        echo "REACHABLE_CHECKOUT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
         echo "Reachable remediation branch: $branch"
 
     - name: Install selected coding agent
@@ -461,6 +462,7 @@ runs:
         esac
 
     - name: Remediate and verify
+      id: remediate
       if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate == 'true' && inputs.rescan_only != 'true' }}
       uses: sthenos-security/reach-ci-github/actions/remediation-core@v1.2.3
       env:
@@ -470,6 +472,17 @@ runs:
         OPENAI_API_KEY: ${{ inputs.openai_api_key }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         GITHUB_TOKEN: ${{ github.token }}
+
+    # Keep the agent's code as a patch, pass or fail, before the build and the final proof
+    # scan (Go run 50543937142: the proof scan failed and the fix commit was lost with the
+    # runner). Runs whenever the remediation ran, even if it failed. The patch is the repo's
+    # own code and goes to .reachable/ci-artifacts ("Upload Reachable artifacts"); nothing
+    # here pushes. If the patch cannot be made, the step fails by name.
+    - name: Keep the remediation patch
+      id: keep-patch
+      if: ${{ always() && (steps.remediate.outcome == 'success' || steps.remediate.outcome == 'failure') }}
+      shell: bash
+      run: bash "${{ github.action_path }}/scripts/keep-remediation-patch.sh"
 
     # Build the fixed app before the proof scan (REMEDIATION-ACCEPTANCE-CONTRACT.md revision
     # 2026-12-19 item 6). Same script body as the reusable workflow's build step. The log is
@@ -599,6 +612,7 @@ runs:
     # export stays outside .reachable/ci-artifacts and is uploaded only from a
     # private repository.
     - name: Record finding outcomes
+      id: record-outcomes
       if: ${{ !cancelled() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate == 'true' && inputs.rescan_only != 'true' && (steps.final-proof-scan.outcome == 'success' || steps.final-proof-scan.outcome == 'failure') }}
       shell: bash
       env:
@@ -648,13 +662,38 @@ runs:
             ;;
         esac
 
+    # The run's repo.db, for scoring a run from the database, pass or fail. Same rule as the
+    # private outcome export: it holds the customer's findings, so it stays outside
+    # .reachable/ci-artifacts and is uploaded only from a private repository. Runs when the
+    # remediation ran; if no repo.db can be found the step fails by name.
+    - name: Keep repo.db for the private record
+      id: keep-repo-db
+      if: ${{ !cancelled() && github.event.repository.private == true && (steps.remediate.outcome == 'success' || steps.remediate.outcome == 'failure') }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p .reachable/private-outcomes
+        if ! repo_db="$(python -c 'from reachable.ci.proof_page import find_latest_repo_db; print(find_latest_repo_db())')"; then
+          echo "::error::Keep repo.db: find_latest_repo_db found no repo.db for this run; the private record has no database" >&2
+          exit 1
+        fi
+        if ! cp "$repo_db" .reachable/private-outcomes/repo.db; then
+          echo "::error::Keep repo.db: could not copy ${repo_db} into .reachable/private-outcomes" >&2
+          exit 1
+        fi
+        echo "repo.db kept for the private record (.reachable/private-outcomes/repo.db, uploaded from private repos only)"
+
+    # Uploads whatever the record step and the repo.db step wrote; a step that ran and
+    # succeeded left its file there; if neither file is there, the upload fails.
     - name: Upload private outcome export
-      if: ${{ !cancelled() && github.event.repository.private == true && hashFiles('.reachable/private-outcomes/outcomes.json') != '' }}
+      if: ${{ !cancelled() && github.event.repository.private == true && (steps.record-outcomes.outcome == 'success' || steps.keep-repo-db.outcome == 'success') }}
       uses: actions/upload-artifact@v5
       with:
         name: reachable-private-outcomes
-        if-no-files-found: ignore
-        path: .reachable/private-outcomes/outcomes.json
+        if-no-files-found: error
+        path: |
+          .reachable/private-outcomes/outcomes.json
+          .reachable/private-outcomes/repo.db
 
     - name: Upload private build log
       if: ${{ !cancelled() && github.event.repository.private == true && steps.build-fixed-app.outputs.build_log != '' }}

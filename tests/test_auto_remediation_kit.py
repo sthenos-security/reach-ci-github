@@ -318,11 +318,11 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         private = WORKFLOW[WORKFLOW.index("      - name: Upload private outcome export\n"):]
         private = private[: private.index("\n      - name:", 1)]
         self.assertIn("github.event.repository.private == true", private)
-        self.assertIn("path: .reachable/private-outcomes/outcomes.json", private)
+        self.assertIn("\n            .reachable/private-outcomes/outcomes.json\n", private)
 
     @staticmethod
     def _build_step_script() -> str:
-        start = WORKFLOW.index("      - name: Keep the patch and build the fixed app\n")
+        start = WORKFLOW.index("      - name: Build the fixed app\n")
         step = WORKFLOW[start : WORKFLOW.index("\n      - name:", start + 1)]
         body = step.split("        run: |\n", 1)[1]
         return textwrap.dedent(body)
@@ -511,6 +511,205 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         self.assertIn('case "$rescan_status" in', REMEDIATION_CORE)
         self.assertNotIn("ACTION REQUIRED   ", REMEDIATION_CORE)
 
+
+
+def _trim_step(step: str) -> str:
+    """Drop the comment block that introduces the NEXT step (it sits at step indent, before its `- name:`)."""
+    lines = step.rstrip("\n").split("\n")
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    return "\n".join(lines) + "\n"
+
+
+def _steps_between(text: str, indent: str, first: str, last: str) -> list[str]:
+    """The steps of a workflow/action text strictly between the steps named `first` and `last`."""
+    start = text.index(f"{indent}- name: {first}\n")
+    end = text.index(f"{indent}- name: {last}\n")
+    chunks = text[start:end].split(f"\n{indent}- name: ")[1:]
+    return [_trim_step(f"{indent}- name: {c}") for c in chunks]
+
+
+def _step_named(text: str, indent: str, name: str) -> str:
+    start = text.index(f"{indent}- name: {name}\n")
+    return _trim_step(text[start : text.index(f"\n{indent}- name:", start + 1)])
+
+
+def _step_script(step: str, indent: str) -> str:
+    """The bash the runner executes for a step: the inline `run: |` body, or the action's script file."""
+    if f"{indent}  run: |\n" in step:
+        return textwrap.dedent(step.split(f"{indent}  run: |\n", 1)[1])
+    line = step.split(f"{indent}  run: ", 1)[1].splitlines()[0]
+    return line.replace("${{ github.action_path }}", str(ROOT))
+
+
+def _step_text_with_files(step: str) -> str:
+    """The step plus the body of any repo script it runs, so a step is judged by what it executes."""
+    text = step
+    for name in ("build-fixed-app.sh", "keep-remediation-patch.sh"):
+        if f"scripts/{name}" in step:
+            text += (ROOT / "scripts" / name).read_text(encoding="utf-8")
+    return text
+
+
+class FailedProofKeepsTheRecordTests(unittest.TestCase):
+    """Go run 50543937142 (2026-12-19, DEMO-PROOF-go-2026-12-20.md blocker 1/2): the final proof scan
+    failed, the push was skipped, and the fix commit 67695b6 existed only on the runner: no patch, no
+    repo.db. Rule: a failed or incomplete run always uploads the agent's code as a patch (every repo:
+    it is the repo's own code), the outcome record (dispositions.json; the private export from private
+    repos only) and repo.db (private repos only, as the private export); it never pushes and never
+    opens a PR; if the patch cannot be made, the step fails by name."""
+
+    LANES = (("workflow", WORKFLOW, "      "), ("action", ROOT_ACTION, "    "))
+    GIT = ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
+
+    def _scratch_repo(self) -> tuple[Path, str]:
+        """A repo whose remediation branch carries the agent's commit, as remediation-core leaves it."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)], check=False))
+        repo = tmp / "repo"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        (repo / "handler.py").write_text("def handler(q):\n    return run(q)\n", encoding="utf-8")
+        subprocess.run([*self.GIT, "-C", str(repo), "add", "handler.py"], check=True)
+        subprocess.run([*self.GIT, "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo), "switch", "-q", "-c", "reachable-remediate-x"], check=True)
+        (repo / "handler.py").write_text("def handler(q):\n    return run(escape_query(q))\n", encoding="utf-8")
+        (repo / "sanitize.py").write_text("def escape_query(q):\n    return q.replace(\"'\", \"''\")\n", encoding="utf-8")
+        subprocess.run([*self.GIT, "-C", str(repo), "add", "handler.py", "sanitize.py"], check=True)
+        subprocess.run([*self.GIT, "-C", str(repo), "commit", "-q", "-m", "fix: reachable remediation"], check=True)
+        return repo, base
+
+    @staticmethod
+    def _run(script: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", script], cwd=cwd, capture_output=True, text=True, timeout=300, check=False,
+            env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", **env},
+        )
+
+    def test_a_failed_proof_scan_still_leaves_the_remediation_patch_for_upload(self) -> None:
+        for lane, text, indent in self.LANES:
+            with self.subTest(lane):
+                repo, base = self._scratch_repo()
+                out = repo.parent / "github_output"
+                out.write_text("", encoding="utf-8")
+                env = {"REACHABLE_CHECKOUT_SHA": base, "REACHABLE_REMEDIATION_COMMITTED": "true", "GITHUB_OUTPUT": str(out)}
+                # Every step the runner reaches after the remediation and before the proof scan,
+                # that keeps the patch. None on the Marketplace action before this fix.
+                keepers = [
+                    s for s in _steps_between(text, indent, "Remediate and verify", "Final proof scan")
+                    if "remediation.patch" in _step_text_with_files(s)
+                ]
+                self.assertTrue(keepers, f"{lane}: no step keeps remediation.patch between the remediation and the proof scan")
+                for step in keepers:
+                    self.assertIn("always()", step.split(f"{indent}  if: ", 1)[1].splitlines()[0], f"{lane}: {step.splitlines()[0]}")
+                    proc = self._run(_step_script(step, indent), repo, env)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                # The final proof scan fails (reachctl --fail-on exit 2), as in run 50543937142.
+                stub = repo.parent / "bin" / "reachctl"
+                stub.parent.mkdir()
+                stub.write_text("#!/bin/bash\necho 'ACTION REQUIRED 4'\nexit 2\n", encoding="utf-8")
+                stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+                proof = _step_script(_step_named(text, indent, "Final proof scan"), indent).replace("${{ inputs.target_branch }}", "main")
+                proc = self._run(proof, repo, {
+                    "PATH": f"{stub.parent}:/usr/bin:/bin:/opt/homebrew/bin", "REACHABLE_TARGET_BRANCH": "main",
+                    "REACHABLE_REMEDIATION_BRANCH": "reachable-remediate-x", "REACHABLE_PUBLISH_CLOUD": "false",
+                    "REACHABLE_PROOF_FAIL_ON": "any", "GITHUB_RUN_ID": "1",
+                    # Non-empty, so the step's arrays are set under macOS bash 3.2 `set -u` (the runner has bash 5).
+                    "REACHABLE_LLM_PROVIDER": "openai", "REACHABLE_SCAN_EXTRA_FLAGS": "--no-color",
+                })
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                patch = repo / ".reachable" / "ci-artifacts" / "remediation.patch"
+                self.assertTrue(patch.is_file(), f"{lane}: {patch} missing after a failed proof scan")
+                diff = patch.read_text(encoding="utf-8")
+                self.assertIn("+    return run(escape_query(q))", diff)
+                self.assertIn("-    return run(q)", diff)
+                self.assertIn("diff --git a/sanitize.py b/sanitize.py", diff)
+                # The patch rebuilds the agent's code on the baseline: a reviewer can read and apply it.
+                check = repo.parent / "check"
+                subprocess.run(["git", "clone", "-q", str(repo), str(check)], check=True)
+                subprocess.run(["git", "-C", str(check), "checkout", "-q", base], check=True)
+                applied = subprocess.run(["git", "-C", str(check), "apply", "--check", str(patch)], capture_output=True, text=True, check=False)
+                self.assertEqual(applied.returncode, 0, applied.stderr)
+                # The patch rides in the artifact that is uploaded on every run, pass or fail.
+                upload = _step_named(text, indent, "Upload Reachable artifacts")
+                self.assertIn("always()", upload)
+                self.assertIn("path: .reachable/ci-artifacts/**", upload)
+                # A failed proof scan still pushes nothing and opens no PR: the push runs only on success.
+                push_if = _step_named(text, indent, "Push remediation branch").split(f"{indent}  if: ", 1)[1].splitlines()[0]
+                for word in ("always()", "!cancelled()", "failure()"):
+                    self.assertNotIn(word, push_if)
+                self.assertIn("env.REACHABLE_BRANCH_PUSHED == 'true'", _step_named(text, indent, "Open remediation PR"))
+
+    def test_the_patch_step_fails_by_name_when_no_patch_can_be_made(self) -> None:
+        for lane, text, indent in self.LANES:
+            with self.subTest(lane):
+                script = _step_script(_step_named(text, indent, "Keep the remediation patch"), indent)
+                repo, base = self._scratch_repo()
+                proc = self._run(script, repo, {"REACHABLE_REMEDIATION_COMMITTED": "true"})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("Keep the remediation patch: REACHABLE_CHECKOUT_SHA is empty", proc.stderr)
+                proc = self._run(script, repo, {"REACHABLE_CHECKOUT_SHA": "0" * 40, "REACHABLE_REMEDIATION_COMMITTED": "true"})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("Keep the remediation patch: git diff against 000000000000 failed", proc.stderr)
+                head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+                proc = self._run(script, repo, {"REACHABLE_CHECKOUT_SHA": head, "REACHABLE_REMEDIATION_COMMITTED": "true"})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("the remediation commit exists but the patch", proc.stderr)
+                # Runs whenever the remediation ran, even when it failed.
+                self.assertIn("steps.remediate.outcome == 'failure'", _step_named(text, indent, "Keep the remediation patch"))
+                self.assertIn(f"{indent}  id: remediate\n", _step_named(text, indent, "Remediate and verify"))
+                # The baseline the patch is diffed against is recorded where the branch is made.
+                self.assertIn('echo "REACHABLE_CHECKOUT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"', _step_named(text, indent, "Create remediation branch"))
+
+    def test_the_workflow_and_the_action_keep_the_patch_with_one_body(self) -> None:
+        script = (ROOT / "scripts" / "keep-remediation-patch.sh").read_text(encoding="utf-8")
+        body = script.split("# --- shared body (keep identical to the workflow's patch step) ---\n", 1)[1]
+        body = body.split("# --- end shared body ---", 1)[0]
+        self.assertIn(body, _step_script(_step_named(WORKFLOW, "      ", "Keep the remediation patch"), "      "))
+
+    def test_a_failed_proof_scan_keeps_repo_db_for_the_private_record_only(self) -> None:
+        for lane, text, indent in self.LANES:
+            with self.subTest(lane):
+                keepers = [
+                    s for s in _steps_between(text, indent, "Record finding outcomes", "Upload private outcome export")
+                    if "repo.db" in s
+                ]
+                self.assertTrue(keepers, f"{lane}: no step keeps repo.db after the outcome record")
+                self.assertEqual(len(keepers), 1)
+                step = keepers[0]
+                step_if = step.split(f"{indent}  if: ", 1)[1].splitlines()[0]
+                self.assertIn("github.event.repository.private == true", step_if)
+                self.assertIn("steps.remediate.outcome == 'failure'", step_if)
+                self.assertNotIn("final-proof-scan.outcome == 'success'", step_if)
+                tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)], check=False))
+                db = tmp / "home" / "scans" / "r" / "repo.db"
+                db.parent.mkdir(parents=True)
+                db.write_bytes(b"SQLite format 3\x00scratch")
+                work = tmp / "work"
+                work.mkdir()
+                stub = tmp / "bin" / "python"
+                stub.parent.mkdir()
+                stub.write_text(f'#!/bin/bash\n[ "$1" = -c ] && [[ "$2" == *find_latest_repo_db* ]] || exit 64\necho "{db}"\n', encoding="utf-8")
+                stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+                proc = self._run(_step_script(step, indent), work, {"PATH": f"{stub.parent}:/usr/bin:/bin:/opt/homebrew/bin"})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                kept = work / ".reachable" / "private-outcomes" / "repo.db"
+                self.assertEqual(kept.read_bytes(), db.read_bytes())
+                self.assertFalse((work / ".reachable" / "ci-artifacts").exists())
+                # No repo.db: the step fails by name, never a silent skip.
+                stub.write_text("#!/bin/bash\necho 'FileNotFoundError: no repo.db found' >&2\nexit 1\n", encoding="utf-8")
+                proc = self._run(_step_script(step, indent), tmp / "work", {"PATH": f"{stub.parent}:/usr/bin:/bin:/opt/homebrew/bin"})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("Keep repo.db: find_latest_repo_db found no repo.db", proc.stderr)
+                # Uploaded with the private export, from private repos only, and a missing upload fails.
+                upload = _step_named(text, indent, "Upload private outcome export")
+                self.assertIn("github.event.repository.private == true", upload)
+                self.assertIn(".reachable/private-outcomes/repo.db", upload)
+                self.assertIn(".reachable/private-outcomes/outcomes.json", upload)
+                self.assertIn("if-no-files-found: error", upload)
+                self.assertIn("steps.record-outcomes.outcome == 'success'", upload)
+                self.assertNotIn("repo.db", _step_named(text, indent, "Upload Reachable artifacts").replace("copilot", ""))
 
 class PagesPublishTests(unittest.TestCase):
     """A failed run must never replace the last good public proof page; its
