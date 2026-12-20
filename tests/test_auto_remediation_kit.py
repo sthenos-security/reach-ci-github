@@ -327,7 +327,9 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         body = step.split("        run: |\n", 1)[1]
         return textwrap.dedent(body)
 
-    def _run_build_step(self, files: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, str], Path]:
+    def _run_build_step(
+        self, files: dict[str, str], script: str | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], Path]:
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)], check=False))
         git = ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
@@ -342,7 +344,7 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         output = tmp / "github_output"
         output.write_text("", encoding="utf-8")
         proc = subprocess.run(
-            ["bash", "-c", self._build_step_script()],
+            ["bash", "-c", script if script is not None else self._build_step_script()],
             cwd=tmp,
             env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "REACHABLE_CHECKOUT_SHA": sha, "GITHUB_OUTPUT": str(output)},
             capture_output=True,
@@ -386,6 +388,52 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         self.assertNotIn("build_status=passed", "\n".join(f"{k}={v}" for k, v in outputs.items()))
         self.assertNotIn(" passed\n", proc.stdout)
         self.assertNotIn("build: ok", proc.stdout)
+
+    @staticmethod
+    def _action_build_script() -> str:
+        """The Marketplace action's build step, as the runner executes it (action_path = this repo)."""
+        start = ROOT_ACTION.index("    - name: Build the fixed app\n")
+        step = ROOT_ACTION[start : ROOT_ACTION.index("\n    - name:", start + 1)]
+        run = step.split("      run: ", 1)[1].splitlines()[0]
+        return run.replace("${{ github.action_path }}", str(ROOT))
+
+    def test_the_marketplace_action_builds_privately_and_hands_the_status_on(self) -> None:
+        """REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6, Marketplace path (root action.yml):
+        the build runs in CI, its log stays private, a failed build reaches the proof scan and the
+        outcome record as a status, and the job fails before any push."""
+        marker = "AKIAFAKEBUILDLOGMARKER"
+        proc, outputs, tmp = self._run_build_step(
+            {"app.py": f'key = "{marker}"\ndef broken(:\n'}, script=self._action_build_script()
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(outputs.get("build_status"), "failed", outputs)
+        self.assertNotIn(marker, proc.stdout + proc.stderr)
+        self.assertNotIn("def broken", proc.stdout + proc.stderr)
+        self.assertNotIn("ci-artifacts", outputs["build_log"])
+        self.assertTrue((tmp / outputs["build_log"]).is_file())
+        proc, outputs, _ = self._run_build_step({"app.py": "ok = 1\n"}, script=self._action_build_script())
+        self.assertEqual((proc.returncode, outputs.get("build_status")), (0, "passed"), proc.stdout + proc.stderr)
+        proc, outputs, _ = self._run_build_step({"notes.txt": "no code\n"}, script=self._action_build_script())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(outputs.get("build_status"), "", outputs)
+        self.assertIn("unverifiable", proc.stdout)
+        build = ROOT_ACTION.index("    - name: Build the fixed app\n")
+        proof = ROOT_ACTION.index("    - name: Final proof scan\n")
+        record = ROOT_ACTION.index("    - name: Record finding outcomes\n")
+        stop = ROOT_ACTION.index("    - name: Stop on a broken build\n")
+        self.assertLess(build, proof)
+        self.assertLess(record, stop)
+        self.assertLess(stop, ROOT_ACTION.index("    - name: Push remediation branch\n"))
+        gate = ROOT_ACTION[stop : ROOT_ACTION.index("\n    - name:", stop + 1)]
+        self.assertIn("steps.build-fixed-app.outputs.build_status == 'failed'", gate)
+        finalize = ROOT_ACTION[record : ROOT_ACTION.index("\n    - name:", record + 1)]
+        self.assertIn("steps.build-fixed-app.outputs.build_status", finalize)
+
+    def test_the_workflow_and_the_action_build_with_one_body(self) -> None:
+        script = (ROOT / "scripts" / "build-fixed-app.sh").read_text(encoding="utf-8")
+        body = script.split("# --- shared body (keep identical to the workflow's build step) ---\n", 1)[1]
+        body = body.split("# --- end shared body ---", 1)[0]
+        self.assertIn(body, self._build_step_script())
 
     def test_the_marketplace_action_finalizes_the_same_way(self) -> None:
         action = (ROOT / "action.yml").read_text(encoding="utf-8")

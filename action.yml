@@ -471,12 +471,15 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         GITHUB_TOKEN: ${{ github.token }}
 
-    # No build-status handoff here: this composite action does not build the fixed app.
-    # Only .github/workflows/auto-remediate.yml has "Keep the patch and build the fixed app"
-    # (7b6092c); neither this file nor actions/remediation-core nor scripts/ runs
-    # `go build`, `npm run build` or `compileall`. So "Record finding outcomes" below gets
-    # no --build-status, and the core records the build as unverifiable, never passed
-    # (REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6).
+    # Build the fixed app before the proof scan (REMEDIATION-ACCEPTANCE-CONTRACT.md revision
+    # 2026-12-19 item 6). Same script body as the reusable workflow's build step. The log is
+    # kept private and never printed; a failed build still reaches the proof scan and
+    # "Record finding outcomes", then "Stop on a broken build" fails before any push.
+    - name: Build the fixed app
+      id: build-fixed-app
+      if: ${{ always() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate == 'true' && inputs.rescan_only != 'true' }}
+      shell: bash
+      run: bash "${{ github.action_path }}/scripts/build-fixed-app.sh"
 
     - name: Dispatch Copilot remediation tasks
       if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE == 'copilot-github' && inputs.remediate == 'true' && inputs.rescan_only != 'true' }}
@@ -598,14 +601,36 @@ runs:
     - name: Record finding outcomes
       if: ${{ !cancelled() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate == 'true' && inputs.rescan_only != 'true' && (steps.final-proof-scan.outcome == 'success' || steps.final-proof-scan.outcome == 'failure') }}
       shell: bash
+      env:
+        REACHABLE_BUILD_STATUS: ${{ steps.build-fixed-app.outputs.build_status }}
+        REACHABLE_BUILD_LOG: ${{ steps.build-fixed-app.outputs.build_log }}
       run: |
         set -euo pipefail
         export REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
+        build_args=()
+        case "${REACHABLE_BUILD_STATUS}" in
+          passed|failed)
+            echo "build: ${REACHABLE_BUILD_STATUS} (log kept private)"
+            # TODO(reach-core: finalize_ci build_status, REMEDIATION-ACCEPTANCE-CONTRACT.md
+            # revision 2026-12-19 item 6): uncomment once `reachctl remediate --finalize-ci`
+            # accepts --build-status/--build-log. Off until then: today's reachctl rejects
+            # the flags and the outcomes would not be written at all.
+            # build_args+=(--build-status="${REACHABLE_BUILD_STATUS}" --build-log="${REACHABLE_BUILD_LOG}")
+            ;;
+          "")
+            echo "build: no build ran; status unverifiable (not passed)"
+            ;;
+          *)
+            echo "ERROR: unknown build status '${REACHABLE_BUILD_STATUS}'" >&2
+            exit 1
+            ;;
+        esac
         reachctl remediate . \
           --finalize-ci \
           --run-id="${REACHABLE_REMEDIATION_RUN_ID}" \
           --output-dir=.reachable/ci-artifacts \
-          --private-export=.reachable/private-outcomes/outcomes.json
+          --private-export=.reachable/private-outcomes/outcomes.json \
+          "${build_args[@]}"
 
     - name: Upload private outcome export
       if: ${{ !cancelled() && github.event.repository.private == true && hashFiles('.reachable/private-outcomes/outcomes.json') != '' }}
@@ -614,6 +639,22 @@ runs:
         name: reachable-private-outcomes
         if-no-files-found: ignore
         path: .reachable/private-outcomes/outcomes.json
+
+    - name: Upload private build log
+      if: ${{ !cancelled() && github.event.repository.private == true && steps.build-fixed-app.outputs.build_log != '' }}
+      uses: actions/upload-artifact@v5
+      with:
+        name: reachable-private-build-log
+        if-no-files-found: error
+        path: ${{ steps.build-fixed-app.outputs.build_log }}
+
+    # The proof scan and the outcomes ran on the broken tree; nothing broken is pushed.
+    - name: Stop on a broken build
+      if: ${{ !cancelled() && steps.build-fixed-app.outputs.build_status == 'failed' }}
+      shell: bash
+      run: |
+        echo "::error::the fixed app does not build; the outcomes are recorded, nothing is pushed"
+        exit 1
 
     - name: Push remediation branch
       if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate == 'true' && inputs.rescan_only != 'true' }}
