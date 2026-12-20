@@ -444,6 +444,64 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         self.assertIn("--private-export=.reachable/private-outcomes/outcomes.json", action)
         self.assertIn("github.event.repository.private == true", action)
 
+    @staticmethod
+    def _record_step_script(text: str, indent: str) -> str:
+        start = text.index(f"{indent}- name: Record finding outcomes\n")
+        step = text[start : text.index(f"\n{indent}- name:", start + 1)]
+        return textwrap.dedent(step.split(f"{indent}  run: |\n", 1)[1])
+
+    def _run_record_step(self, script: str, *, status: str, log: str, reachctl_exit: int) -> tuple[int, list[str], str]:
+        """Run the record step with a stub reachctl that records its argv and exits as told."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)], check=False))
+        stub = tmp / "bin" / "reachctl"
+        stub.parent.mkdir()
+        stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" > "{tmp}/argv"\nexit {reachctl_exit}\n', encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        summary = tmp / "summary"
+        summary.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            cwd=tmp,
+            env={"PATH": f"{stub.parent}:/usr/bin:/bin:/opt/homebrew/bin", "GITHUB_RUN_ID": "1",
+                 "GITHUB_STEP_SUMMARY": str(summary), "REACHABLE_BUILD_STATUS": status, "REACHABLE_BUILD_LOG": log},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        argv = (tmp / "argv").read_text(encoding="utf-8").splitlines() if (tmp / "argv").exists() else []
+        return proc.returncode, argv, proc.stdout + proc.stderr + summary.read_text(encoding="utf-8")
+
+    def test_the_record_step_hands_the_build_status_on_and_treats_exit_9_as_recorded(self) -> None:
+        """REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6: the build status and log reach
+        `reachctl remediate --finalize-ci`; exit 9 (incomplete) is recorded, not a crash; any other
+        non-zero exit fails the step. Both the reusable workflow and the Marketplace action."""
+        for name, script in (
+            ("workflow", self._record_step_script(WORKFLOW, "      ")),
+            ("action", self._record_step_script(ROOT_ACTION, "    ")),
+        ):
+            with self.subTest(name):
+                rc, argv, out = self._run_record_step(script, status="failed", log="/tmp/b.log", reachctl_exit=9)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("--build-status=failed", argv)
+                self.assertIn("--build-log=/tmp/b.log", argv)
+                self.assertIn("incomplete, recorded", out)
+                rc, argv, out = self._run_record_step(script, status="passed", log="", reachctl_exit=0)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("--build-status=passed", argv)
+                self.assertFalse([a for a in argv if a.startswith("--build-log")], argv)
+                rc, argv, out = self._run_record_step(script, status="", log="", reachctl_exit=0)
+                self.assertEqual(rc, 0, out)
+                self.assertFalse([a for a in argv if a.startswith("--build-")], argv)
+                rc, _, out = self._run_record_step(script, status="passed", log="", reachctl_exit=3)
+                self.assertEqual(rc, 3, out)
+                self.assertNotIn("incomplete, recorded", out)
+
+    def test_the_upload_and_the_broken_build_stop_run_whatever_the_record_step_did(self) -> None:
+        for text, indent in ((WORKFLOW, "      "), (ROOT_ACTION, "    ")):
+            for name in ("Upload private build log", "Stop on a broken build"):
+                start = text.index(f"{indent}- name: {name}\n")
+                step = text[start : text.index(f"\n{indent}- name:", start + 1)]
+                self.assertIn("if: ${{ !cancelled() &&", step)
+
     def test_the_record_step_runs_after_each_batch_on_the_private_log(self) -> None:
         self.assertIn('--record-agent-output="$agent_log" --run-id="$run_id"', REMEDIATION_CORE)
         self.assertIn('REACHABLE_REMEDIATION_RUN_ID="$ci_run_id"', REMEDIATION_CORE)

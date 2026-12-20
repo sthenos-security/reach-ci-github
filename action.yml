@@ -611,11 +611,13 @@ runs:
         case "${REACHABLE_BUILD_STATUS}" in
           passed|failed)
             echo "build: ${REACHABLE_BUILD_STATUS} (log kept private)"
-            # TODO(reach-core: finalize_ci build_status, REMEDIATION-ACCEPTANCE-CONTRACT.md
-            # revision 2026-12-19 item 6): uncomment once `reachctl remediate --finalize-ci`
-            # accepts --build-status/--build-log. Off until then: today's reachctl rejects
-            # the flags and the outcomes would not be written at all.
-            # build_args+=(--build-status="${REACHABLE_BUILD_STATUS}" --build-log="${REACHABLE_BUILD_LOG}")
+            # REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6: failed makes every
+            # finding the final scan cleared still_present (broken_build); only a redacted excerpt
+            # of the log is stored. Needs a reachctl with --build-status/--build-log.
+            build_args+=(--build-status="${REACHABLE_BUILD_STATUS}")
+            if [ -n "${REACHABLE_BUILD_LOG}" ]; then
+              build_args+=(--build-log="${REACHABLE_BUILD_LOG}")
+            fi
             ;;
           "")
             echo "build: no build ran; status unverifiable (not passed)"
@@ -625,12 +627,26 @@ runs:
             exit 1
             ;;
         esac
+        # Exit 9 = remediation incomplete (work left undone, e.g. broken_build): the outcomes
+        # ARE recorded, so it is reported, not a crash. Any other non-zero exit fails the step.
+        rc=0
         reachctl remediate . \
           --finalize-ci \
           --run-id="${REACHABLE_REMEDIATION_RUN_ID}" \
           --output-dir=.reachable/ci-artifacts \
           --private-export=.reachable/private-outcomes/outcomes.json \
-          "${build_args[@]}"
+          ${build_args[@]+"${build_args[@]}"} || rc=$?
+        case "${rc}" in
+          0) ;;
+          9)
+            echo "::warning::remediation incomplete, recorded (reachctl exit 9): see dispositions.json"
+            echo "Remediation outcome: **incomplete, recorded** (reachctl exit 9; build: ${REACHABLE_BUILD_STATUS:-unverifiable})" >> "${GITHUB_STEP_SUMMARY}"
+            ;;
+          *)
+            echo "ERROR: reachctl remediate --finalize-ci failed (exit ${rc})" >&2
+            exit "${rc}"
+            ;;
+        esac
 
     - name: Upload private outcome export
       if: ${{ !cancelled() && github.event.repository.private == true && hashFiles('.reachable/private-outcomes/outcomes.json') != '' }}
