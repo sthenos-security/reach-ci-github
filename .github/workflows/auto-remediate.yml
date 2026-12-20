@@ -545,6 +545,7 @@ jobs:
           echo "Dispatched ${task_count} Copilot remediation task(s)."
 
       - name: Final proof scan
+        id: final-proof-scan
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && (inputs.remediate || inputs.rescan_only) }}
         shell: bash
         env:
@@ -583,6 +584,34 @@ jobs:
             --sarif .reachable/ci-artifacts/reachable-after-final.sarif \
             "${provider_args[@]}" \
             "${extra_args[@]}"
+
+      # Change set 2026-12-19 G2: after the final proof scan, reachctl writes one
+      # outcome per baseline finding for this CI run from the agent answers the
+      # core recorded after each batch. dispositions.json (identity, file:line,
+      # type, outcome, reason; no prompt text, no secret value) goes with the run's
+      # artifacts. The private export of the outcome tables is written OUTSIDE
+      # .reachable/ci-artifacts and uploaded only from a private repository.
+      # Runs when the proof scan ran, pass or fail (its --fail-on exit is not a
+      # reason to lose the outcomes).
+      - name: Record finding outcomes
+        if: ${{ !cancelled() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only && (steps.final-proof-scan.outcome == 'success' || steps.final-proof-scan.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
+          reachctl remediate . \
+            --finalize-ci \
+            --run-id="${REACHABLE_REMEDIATION_RUN_ID}" \
+            --output-dir=.reachable/ci-artifacts \
+            --private-export=.reachable/private-outcomes/outcomes.json
+
+      - name: Upload private outcome export
+        if: ${{ !cancelled() && github.event.repository.private == true && hashFiles('.reachable/private-outcomes/outcomes.json') != '' }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: reachable-private-outcomes
+          if-no-files-found: ignore
+          path: .reachable/private-outcomes/outcomes.json
 
       - name: Push remediation branch
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate && !inputs.rescan_only }}

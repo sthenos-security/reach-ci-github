@@ -123,6 +123,10 @@ write_outputs() {
   fi
 }
 
+# The CI run id every outcome of this campaign is keyed on: the same value the
+# workflow's final proof scan and finalize step use (change set 2026-12-19 G2).
+ci_run_id="${REACHABLE_REMEDIATION_RUN_ID:-${GITHUB_RUN_ID:?GITHUB_RUN_ID or REACHABLE_REMEDIATION_RUN_ID is required}-${GITHUB_RUN_ATTEMPT:-1}}"
+
 bundle_log="${RUNNER_TEMP:-/tmp}/reachable-bundle-output.txt"
 for batch in $(seq 1 "$max_batches"); do
   echo "== Reachable remediation batch ${batch}/${max_batches} =="
@@ -186,6 +190,13 @@ for batch in $(seq 1 "$max_batches"); do
     python3 "${REACHABLE_SANITIZE_AGENT_LOG_PY:?REACHABLE_SANITIZE_AGENT_LOG_PY is required}" "$agent_log" >&2 || true
     exit "$agent_status"
   fi
+
+  # CI reads the agent's answer (change set 2026-12-19 G2): reachctl parses the
+  # private log on the runner against this batch's selected rules only and
+  # records the verdicts under the CI run id. It reads the log in place and
+  # prints counts only; the log itself is never uploaded or printed.
+  REACHABLE_REMEDIATION_RUN_ID="$ci_run_id" \
+    reachctl remediate . --record-agent-output="$agent_log" --run-id="$run_id"
 
   reachctl remediate . --output-dir .reachable/remediation-bundle --cleanup || true
 

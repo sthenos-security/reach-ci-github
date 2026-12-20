@@ -544,6 +544,7 @@ runs:
         echo "Dispatched ${task_count} Copilot remediation task(s)."
 
     - name: Final proof scan
+      id: final-proof-scan
       if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && (inputs.remediate == 'true' || inputs.rescan_only == 'true') }}
       shell: bash
       env:
@@ -582,6 +583,30 @@ runs:
           --sarif .reachable/ci-artifacts/reachable-after-final.sarif \
           "${provider_args[@]}" \
           "${extra_args[@]}"
+
+    # Change set 2026-12-19 G2: one outcome per baseline finding after the proof
+    # scan (pass or fail). dispositions.json goes with the artifacts; the private
+    # export stays outside .reachable/ci-artifacts and is uploaded only from a
+    # private repository.
+    - name: Record finding outcomes
+      if: ${{ !cancelled() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate == 'true' && inputs.rescan_only != 'true' && (steps.final-proof-scan.outcome == 'success' || steps.final-proof-scan.outcome == 'failure') }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        export REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
+        reachctl remediate . \
+          --finalize-ci \
+          --run-id="${REACHABLE_REMEDIATION_RUN_ID}" \
+          --output-dir=.reachable/ci-artifacts \
+          --private-export=.reachable/private-outcomes/outcomes.json
+
+    - name: Upload private outcome export
+      if: ${{ !cancelled() && github.event.repository.private == true && hashFiles('.reachable/private-outcomes/outcomes.json') != '' }}
+      uses: actions/upload-artifact@v5
+      with:
+        name: reachable-private-outcomes
+        if-no-files-found: ignore
+        path: .reachable/private-outcomes/outcomes.json
 
     - name: Push remediation branch
       if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate == 'true' && inputs.rescan_only != 'true' }}

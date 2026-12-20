@@ -290,7 +290,7 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("remediation-core sanitizer smoke ok (7 cases)", proc.stdout)
+        self.assertIn("remediation-core sanitizer smoke ok (8 cases)", proc.stdout)
 
     def test_agent_output_goes_to_the_private_log_only(self) -> None:
         self.assertIn('agent_log_dir="${REACHABLE_AGENT_LOG_DIR:-.reachable/private-agent-logs}"', REMEDIATION_CORE)
@@ -298,6 +298,40 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         self.assertIn('exit "$agent_status"', REMEDIATION_CORE)
         action = (ROOT / "actions" / "remediation-core" / "action.yml").read_text(encoding="utf-8")
         self.assertIn('export REACHABLE_SANITIZE_AGENT_LOG_PY="$toolkit_root/scripts/sanitize-agent-log.py"', action)
+
+    def test_finalize_runs_after_the_final_proof_scan_and_keeps_the_export_private(self) -> None:
+        """Change set 2026-12-19 G2: the outcomes are written after the proof scan, pass or fail;
+        dispositions.json goes with the artifacts, the private export never does on a public repo."""
+        proof = WORKFLOW.index("      - name: Final proof scan\n")
+        finalize = WORKFLOW.index("      - name: Record finding outcomes\n")
+        upload = WORKFLOW.index("      - name: Upload Reachable artifacts\n")
+        self.assertLess(proof, finalize)
+        self.assertLess(finalize, upload)
+        step = WORKFLOW[finalize:WORKFLOW.index("\n      - name:", finalize + 1)]
+        self.assertIn("steps.final-proof-scan.outcome == 'success' || steps.final-proof-scan.outcome == 'failure'", step)
+        self.assertIn("--finalize-ci", step)
+        self.assertIn('--run-id="${REACHABLE_REMEDIATION_RUN_ID}"', step)
+        self.assertIn('REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"', step)
+        self.assertIn("--output-dir=.reachable/ci-artifacts", step)
+        self.assertIn("--private-export=.reachable/private-outcomes/outcomes.json", step)
+        self.assertNotIn("ci-artifacts", step.split("--private-export=", 1)[1].splitlines()[0])
+        private = WORKFLOW[WORKFLOW.index("      - name: Upload private outcome export\n"):]
+        private = private[: private.index("\n      - name:", 1)]
+        self.assertIn("github.event.repository.private == true", private)
+        self.assertIn("path: .reachable/private-outcomes/outcomes.json", private)
+
+    def test_the_marketplace_action_finalizes_the_same_way(self) -> None:
+        action = (ROOT / "action.yml").read_text(encoding="utf-8")
+        proof = action.index("    - name: Final proof scan\n")
+        finalize = action.index("    - name: Record finding outcomes\n")
+        self.assertLess(proof, finalize)
+        self.assertLess(finalize, action.index("    - name: Upload Reachable artifacts\n"))
+        self.assertIn("--private-export=.reachable/private-outcomes/outcomes.json", action)
+        self.assertIn("github.event.repository.private == true", action)
+
+    def test_the_record_step_runs_after_each_batch_on_the_private_log(self) -> None:
+        self.assertIn('--record-agent-output="$agent_log" --run-id="$run_id"', REMEDIATION_CORE)
+        self.assertIn('REACHABLE_REMEDIATION_RUN_ID="$ci_run_id"', REMEDIATION_CORE)
 
     def test_rescan_gates_on_reachctl_exit_code(self) -> None:
         self.assertIn("--fail-on any", REMEDIATION_CORE)

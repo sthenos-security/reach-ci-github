@@ -22,9 +22,11 @@ set -euo pipefail
 case "${1:-}" in
   remediate)
     printf '%s\n' "$*" >> "$PWD/remediate-args.log"
-    output_dir=""; cleanup=false; emit_prompt=false; run_id=""
+    output_dir=""; cleanup=false; emit_prompt=false; run_id=""; record_log=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
+        --record-agent-output=*) record_log="${1#*=}"; shift ;;
+        --run-id=*) run_id="${1#*=}"; shift ;;
         --output-dir) output_dir="${2:-}"; shift 2 ;;
         --cleanup) cleanup=true; shift ;;
         --emit-prompt) emit_prompt=true; shift ;;
@@ -32,6 +34,15 @@ case "${1:-}" in
         *) shift ;;
       esac
     done
+    if [[ -n "$record_log" ]]; then
+      # The record step reads the private log in place, for the dispatch just
+      # issued, under the CI run id; it never prints the log.
+      test -f "$record_log" || { echo "record step: no log at $record_log" >&2; exit 2; }
+      test -n "${REACHABLE_REMEDIATION_RUN_ID:-}" || { echo "record step: no CI run id" >&2; exit 2; }
+      printf 'record %s %s %s\n' "$run_id" "$record_log" "$REACHABLE_REMEDIATION_RUN_ID" >> "$PWD/record-args.log"
+      echo "Recorded the agent's answer for dispatch ${run_id}: 0 verdict(s)"
+      exit 0
+    fi
     if [[ "$emit_prompt" == "true" ]]; then
       # The prompt is recomposed from the database by run id, on stdout.
       # Refuse an id never issued: a fake that answers any id would let the
@@ -145,6 +156,7 @@ run_case() {
       REACHABLE_STAGE_PATHS_PY="$ROOT/scripts/stage-paths.py" \
       REACHABLE_SANITIZE_AGENT_LOG_PY="$sanitizer" \
       RUNNER_TEMP="$dir" \
+      GITHUB_RUN_ID="4242" \
       bash "$ROOT/scripts/remediation-core.sh" > "$dir/core.out" 2> "$dir/core.err"
   ) || status=$?
   echo "$status" > "$dir/status"
@@ -242,4 +254,15 @@ CASE_PROVIDER=openai run_case provider 0 2 3
 [ "$(cat "$tmpdir/provider/status")" = 0 ] || fail provider "exit $(cat "$tmpdir/provider/status")"
 [ "$(grep -c -- "--ai-provider openai" "$tmpdir/provider/repo/scan-args.log")" = 2 ] || fail provider "a rescan did not use the entry scan's provider"
 
-echo "remediation-core sanitizer smoke ok (7 cases)"
+# 8. After each batch the record step reads that batch's private log, for that
+# batch's dispatch, under the CI run id (change set 2026-12-19 G2), before the
+# batch's rescan; nothing is recorded for a batch whose agent failed.
+[ "$(cat "$tmpdir/clean2/repo/record-args.log")" = "record fake-run-1 .reachable/private-agent-logs/agent-batch-1.log 4242-1
+record fake-run-2 .reachable/private-agent-logs/agent-batch-2.log 4242-1" ] || fail clean2 "record step did not run once per batch on its own log"
+grep -q "Recorded the agent's answer for dispatch fake-run-1" "$tmpdir/clean2/core.out" || fail clean2 "no record line"
+[ "$(wc -l < "$tmpdir/finalonly/repo/record-args.log" | tr -d ' ')" = 1 ] || fail finalonly "final_only did not record its one handoff"
+test ! -e "$tmpdir/agentfail/repo/record-args.log" || fail agentfail "recorded after a failed agent"
+awk '/--record-agent-output/{r=NR} /^ *reachctl scan \. /{if(!s)s=NR} END{exit !(r && s && r<s)}' "$ROOT/scripts/remediation-core.sh" \
+  || fail clean2 "the record step is not before the per-batch rescan"
+
+echo "remediation-core sanitizer smoke ok (8 cases)"
