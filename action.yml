@@ -471,6 +471,13 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         GITHUB_TOKEN: ${{ github.token }}
 
+    # No build-status handoff here: this composite action does not build the fixed app.
+    # Only .github/workflows/auto-remediate.yml has "Keep the patch and build the fixed app"
+    # (7b6092c); neither this file nor actions/remediation-core nor scripts/ runs
+    # `go build`, `npm run build` or `compileall`. So "Record finding outcomes" below gets
+    # no --build-status, and the core records the build as unverifiable, never passed
+    # (REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6).
+
     - name: Dispatch Copilot remediation tasks
       if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE == 'copilot-github' && inputs.remediate == 'true' && inputs.rescan_only != 'true' }}
       shell: bash

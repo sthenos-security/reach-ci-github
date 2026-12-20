@@ -461,8 +461,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
 
       # Every run keeps the code the agent left, pass or fail, and builds it before the
-      # proof scan (reach-core REMEDIATION-FIX-INSTRUCTION.md §13.3: build before publish).
+      # proof scan (reach-core REMEDIATION-FIX-INSTRUCTION.md §13.3: build before publish;
+      # REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6: the build runs in CI
+      # only and comes in through --finalize-ci).
+      # The build log is the customer's code output and may hold secrets: it goes to a
+      # private path outside .reachable/ci-artifacts (which is uploaded on every repo) and
+      # is never printed. No product redactor is callable from this step, so no excerpt.
+      # A failed build does not stop the job here: the proof scan and "Record finding
+      # outcomes" still run, and "Stop on a broken build" fails the job before any push.
+      # Outputs: build_status = passed | failed | "" (no build ran: unverifiable, never
+      # passed); build_log = the private log path.
       - name: Keep the patch and build the fixed app
+        id: build-fixed-app
         if: ${{ always() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only && env.REACHABLE_CHECKOUT_SHA != '' }}
         shell: bash
         run: |
@@ -472,20 +482,33 @@ jobs:
           git diff --binary "${REACHABLE_CHECKOUT_SHA}" -- . ':(exclude).reachable' > "$out/remediation.patch"
           git status --porcelain --untracked-files=all -- . ':(exclude).reachable' > "$out/remediation.status"
           echo "patch: $(grep -c '^diff --git' "$out/remediation.patch" || true) file(s) changed; new files listed in remediation.status"
-          build_log="$out/build.log"
+          private_dir=.reachable/private-build
+          mkdir -p "$private_dir"
+          build_log="$private_dir/build.log"
+          build_cmd=""
+          build_rc=0
           if [ -f go.mod ]; then
-            echo "build: go build ./..."
-            timeout 600 go build ./... > "$build_log" 2>&1 || { cat "$build_log"; echo "::error::the fixed app does not build (go build ./...)"; exit 1; }
+            build_cmd="go build ./..."
+            timeout 600 go build ./... > "$build_log" 2>&1 || build_rc=$?
           elif [ -f package.json ] && node -e 'process.exit(require("./package.json").scripts?.build ? 0 : 1)'; then
-            echo "build: npm ci && npm run build"
-            { timeout 600 npm ci && timeout 600 npm run build; } > "$build_log" 2>&1 || { cat "$build_log"; echo "::error::the fixed app does not build (npm run build)"; exit 1; }
+            build_cmd="npm ci && npm run build"
+            { timeout 600 npm ci && timeout 600 npm run build; } > "$build_log" 2>&1 || build_rc=$?
           elif git ls-files '*.py' | grep -q .; then
-            echo "build: python3 -m compileall"
-            timeout 300 python3 -m compileall -q . > "$build_log" 2>&1 || { cat "$build_log"; echo "::error::the fixed app does not compile (python3 -m compileall)"; exit 1; }
-          else
-            echo "build: no Go module, no npm build script, no Python files: nothing to build" | tee "$build_log"
+            build_cmd="python3 -m compileall"
+            timeout 300 python3 -m compileall -q . > "$build_log" 2>&1 || build_rc=$?
           fi
-          echo "build: ok"
+          echo "build_log=$build_log" >> "$GITHUB_OUTPUT"
+          if [ -z "$build_cmd" ]; then
+            echo "no Go module, no npm build script, no Python files: no build ran" > "$build_log"
+            echo "build_status=" >> "$GITHUB_OUTPUT"
+            echo "build: no Go module, no npm build script, no Python files; no build ran, status unverifiable (not passed)"
+          elif [ "$build_rc" -eq 0 ]; then
+            echo "build_status=passed" >> "$GITHUB_OUTPUT"
+            echo "build: $build_cmd passed"
+          else
+            echo "build_status=failed" >> "$GITHUB_OUTPUT"
+            echo "::error::the fixed app does not build ($build_cmd, exit $build_rc); the log is kept private, not printed"
+          fi
 
       - name: Dispatch Copilot remediation tasks
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE == 'copilot-github' && inputs.remediate && !inputs.rescan_only }}
@@ -596,14 +619,36 @@ jobs:
       - name: Record finding outcomes
         if: ${{ !cancelled() && env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only && (steps.final-proof-scan.outcome == 'success' || steps.final-proof-scan.outcome == 'failure') }}
         shell: bash
+        env:
+          REACHABLE_BUILD_STATUS: ${{ steps.build-fixed-app.outputs.build_status }}
+          REACHABLE_BUILD_LOG: ${{ steps.build-fixed-app.outputs.build_log }}
         run: |
           set -euo pipefail
           export REACHABLE_REMEDIATION_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"
+          build_args=()
+          case "${REACHABLE_BUILD_STATUS}" in
+            passed|failed)
+              echo "build: ${REACHABLE_BUILD_STATUS} (log kept private)"
+              # TODO(reach-core: finalize_ci build_status, REMEDIATION-ACCEPTANCE-CONTRACT.md
+              # revision 2026-12-19 item 6): uncomment once `reachctl remediate --finalize-ci`
+              # accepts --build-status/--build-log. Off until then: today's reachctl rejects
+              # the flags and the outcomes would not be written at all.
+              # build_args+=(--build-status="${REACHABLE_BUILD_STATUS}" --build-log="${REACHABLE_BUILD_LOG}")
+              ;;
+            "")
+              echo "build: no build ran; status unverifiable (not passed)"
+              ;;
+            *)
+              echo "ERROR: unknown build status '${REACHABLE_BUILD_STATUS}'" >&2
+              exit 1
+              ;;
+          esac
           reachctl remediate . \
             --finalize-ci \
             --run-id="${REACHABLE_REMEDIATION_RUN_ID}" \
             --output-dir=.reachable/ci-artifacts \
-            --private-export=.reachable/private-outcomes/outcomes.json
+            --private-export=.reachable/private-outcomes/outcomes.json \
+            "${build_args[@]}"
 
       - name: Upload private outcome export
         if: ${{ !cancelled() && github.event.repository.private == true && hashFiles('.reachable/private-outcomes/outcomes.json') != '' }}
@@ -612,6 +657,22 @@ jobs:
           name: reachable-private-outcomes
           if-no-files-found: ignore
           path: .reachable/private-outcomes/outcomes.json
+
+      - name: Upload private build log
+        if: ${{ !cancelled() && github.event.repository.private == true && steps.build-fixed-app.outputs.build_log != '' }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: reachable-private-build-log
+          if-no-files-found: error
+          path: ${{ steps.build-fixed-app.outputs.build_log }}
+
+      # The proof scan and the outcomes ran on the broken tree; nothing broken is pushed.
+      - name: Stop on a broken build
+        if: ${{ !cancelled() && steps.build-fixed-app.outputs.build_status == 'failed' }}
+        shell: bash
+        run: |
+          echo "::error::the fixed app does not build; the outcomes are recorded, nothing is pushed"
+          exit 1
 
       - name: Push remediation branch
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate && !inputs.rescan_only }}

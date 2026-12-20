@@ -320,6 +320,73 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
         self.assertIn("github.event.repository.private == true", private)
         self.assertIn("path: .reachable/private-outcomes/outcomes.json", private)
 
+    @staticmethod
+    def _build_step_script() -> str:
+        start = WORKFLOW.index("      - name: Keep the patch and build the fixed app\n")
+        step = WORKFLOW[start : WORKFLOW.index("\n      - name:", start + 1)]
+        body = step.split("        run: |\n", 1)[1]
+        return textwrap.dedent(body)
+
+    def _run_build_step(self, files: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, str], Path]:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)], check=False))
+        git = ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+        (tmp / "README").write_text("base\n", encoding="utf-8")
+        subprocess.run([*git, "-C", str(tmp), "add", "README"], check=True)
+        subprocess.run([*git, "-C", str(tmp), "commit", "-q", "-m", "base"], check=True)
+        sha = subprocess.run(["git", "-C", str(tmp), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        for name, text in files.items():
+            (tmp / name).write_text(text, encoding="utf-8")
+        subprocess.run([*git, "-C", str(tmp), "add", *files], check=True)
+        output = tmp / "github_output"
+        output.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-c", self._build_step_script()],
+            cwd=tmp,
+            env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "REACHABLE_CHECKOUT_SHA": sha, "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
+        return proc, outputs, tmp
+
+    def test_a_failed_build_is_handed_on_privately_and_never_skips_the_proof_scan(self) -> None:
+        """REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 6: the build runs in CI only and
+        comes in through --finalize-ci. A failed build must reach the proof scan and the outcome record
+        as a status; the customer's build log stays private (never printed, never in the public artifacts)."""
+        marker = "AKIAFAKEBUILDLOGMARKER"
+        proc, outputs, tmp = self._run_build_step({"app.py": f'key = "{marker}"\ndef broken(:\n'})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(outputs.get("build_status"), "failed", outputs)
+        self.assertNotIn(marker, proc.stdout + proc.stderr)
+        self.assertNotIn("def broken", proc.stdout + proc.stderr)
+        log = outputs["build_log"]
+        self.assertNotIn("ci-artifacts", log)
+        self.assertTrue((tmp / log).is_file())
+        self.assertFalse((tmp / ".reachable" / "ci-artifacts" / "build.log").exists())
+        # The job still fails on the broken build, after the outcomes and before any push.
+        record = WORKFLOW.index("      - name: Record finding outcomes\n")
+        stop = WORKFLOW.index("      - name: Stop on a broken build\n")
+        self.assertLess(record, stop)
+        self.assertLess(stop, WORKFLOW.index("      - name: Push remediation branch\n"))
+        gate = WORKFLOW[stop : WORKFLOW.index("\n      - name:", stop + 1)]
+        self.assertIn("steps.build-fixed-app.outputs.build_status == 'failed'", gate)
+        self.assertIn("exit 1", gate)
+        finalize = WORKFLOW[record : WORKFLOW.index("\n      - name:", record + 1)]
+        self.assertIn("steps.build-fixed-app.outputs.build_status", finalize)
+
+    def test_no_build_is_unverifiable_never_passed(self) -> None:
+        proc, outputs, _ = self._run_build_step({"notes.txt": "no code\n"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(outputs.get("build_status"), "", outputs)
+        self.assertIn("unverifiable", proc.stdout)
+        self.assertNotIn("build_status=passed", "\n".join(f"{k}={v}" for k, v in outputs.items()))
+        self.assertNotIn(" passed\n", proc.stdout)
+        self.assertNotIn("build: ok", proc.stdout)
+
     def test_the_marketplace_action_finalizes_the_same_way(self) -> None:
         action = (ROOT / "action.yml").read_text(encoding="utf-8")
         proof = action.index("    - name: Final proof scan\n")
