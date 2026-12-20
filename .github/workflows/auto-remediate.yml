@@ -31,8 +31,10 @@ on:
         type: number
         default: 3
       rescan_strategy:
+        # final_only: one handoff, one final proof scan (AOR "CI Control Loop").
+        # each_batch: rescan after every batch, for debugging.
         type: string
-        default: each_batch
+        default: final_only
       fail_on:
         type: string
         default: exploitable

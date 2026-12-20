@@ -21,6 +21,7 @@ cat > "$bin_dir/reachctl" <<'SH'
 set -euo pipefail
 case "${1:-}" in
   remediate)
+    printf '%s\n' "$*" >> "$PWD/remediate-args.log"
     output_dir=""; cleanup=false; emit_prompt=false; run_id=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -135,7 +136,8 @@ run_case() {
       FAKE_SCAN_EXIT="$scan_exit" \
       REACHABLE_AGENT_TIMEOUT_SEC=' "not-a-number" ' \
       REACHABLE_MAX_BATCHES=" \"$max_batches\" " \
-      REACHABLE_RESCAN_STRATEGY=' "EACH_BATCH" ' \
+      REACHABLE_RESCAN_STRATEGY="${CASE_STRATEGY- \"EACH_BATCH\" }" \
+      REACHABLE_LLM_PROVIDER="${CASE_PROVIDER:-}" \
       REACHABLE_SIGNAL_TYPES=' "ALL" ' \
       REACHABLE_REMEDIATION_BRANCH="reachable-test" \
       REACHABLE_AGENT="codex" \
@@ -215,4 +217,29 @@ run_case scanerr 0 1 3 1
 [ "$(cat "$tmpdir/scanerr/status")" = 1 ] || fail scanerr "exit $(cat "$tmpdir/scanerr/status"), want 1"
 grep -q "Reachable rescan after batch 1 failed (reachctl scan exit 1)." "$tmpdir/scanerr/core.err" || fail scanerr "no failure line"
 
-echo "remediation-core sanitizer smoke ok (5 cases)"
+# 1b. each_batch keeps reachctl's own batch size, and with no provider resolved
+# the rescan passes none (reachctl auto-detects, as before).
+grep -q -- "--max-batch-rules" "$tmpdir/clean1/repo/remediate-args.log" && fail clean1 "each_batch pinned the batch size"
+grep -q -- "--ai-provider" "$tmpdir/clean1/repo/scan-args.log" && fail clean1 "rescan passed a provider nobody resolved"
+
+# 6. Default strategy is final_only (AOR "CI Control Loop"): reachctl selects
+# rules from the latest repo.db, and with no rescan that db does not change, so
+# a second handoff would hand the same rules again. One handoff carries the
+# whole queue (--max-batch-rules 0), max_batches is not looped, and the core
+# runs no scan at all: the workflow's final proof scan is the only judge.
+CASE_STRATEGY="" run_case finalonly 0 99 3
+[ "$(cat "$tmpdir/finalonly/status")" = 0 ] || fail finalonly "exit $(cat "$tmpdir/finalonly/status")"
+[ "$(batches_run finalonly)" = 1 ] || fail finalonly "ran $(batches_run finalonly) batches, want 1"
+[ "$(grep -c -- "--context ci" "$tmpdir/finalonly/repo/remediate-args.log")" = 1 ] || fail finalonly "more than one bundle was built"
+grep -q -- "--context ci .*--max-batch-rules 0" "$tmpdir/finalonly/repo/remediate-args.log" || fail finalonly "the one handoff does not carry the whole queue"
+test ! -e "$tmpdir/finalonly/repo/scan-args.log" || fail finalonly "final_only ran a rescan between batches"
+grep -q "rescan_strategy=final_only: one handoff carries the whole queue" "$tmpdir/finalonly/core.out" || fail finalonly "no final_only line"
+assert_prompt_private finalonly
+
+# 7. each_batch rescans use the entry scan's provider, so the AI cache of the
+# entry scan is reused (Go run 50543937142: entry openai, rescans claude).
+CASE_PROVIDER=openai run_case provider 0 2 3
+[ "$(cat "$tmpdir/provider/status")" = 0 ] || fail provider "exit $(cat "$tmpdir/provider/status")"
+[ "$(grep -c -- "--ai-provider openai" "$tmpdir/provider/repo/scan-args.log")" = 2 ] || fail provider "a rescan did not use the entry scan's provider"
+
+echo "remediation-core sanitizer smoke ok (7 cases)"

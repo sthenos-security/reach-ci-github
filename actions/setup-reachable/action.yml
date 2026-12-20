@@ -149,6 +149,42 @@ runs:
         reachctl version
         echo "Reachable cache size: $(du -sh "$HOME/.reachable" 2>/dev/null | awk '{print $1}' || echo 0)"
 
+    # The oldest reachctl this release of the toolkit works with. The step stops,
+    # naming the version to install, when the installed one is older. No skip.
+    # PLACEHOLDER: set REACHABLE_MIN_REACHCTL_VERSION to the first reachctl release
+    # that carries the G1/G2 changes (change set 2026-12-19) before tagging.
+    - name: Require the minimum reachctl version
+      shell: bash
+      env:
+        REACHABLE_MIN_REACHCTL_VERSION: "1.0.0rc9"
+      run: |
+        set -euo pipefail
+        version_output="$(reachctl version 2>&1)" || true
+        python3 - "$REACHABLE_MIN_REACHCTL_VERSION" "$version_output" <<'PY'
+        import re, sys
+
+        minimum, output = sys.argv[1], sys.argv[2]
+        PHASE = {"a": 0, "b": 1, "rc": 2, None: 3}
+
+        def key(text):
+            m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:(a|b|rc)(\d+))?(?:\+[A-Za-z0-9.]+)?", text)
+            if not m:
+                return None
+            major, minor, patch, phase, num = m.groups()
+            return (int(major), int(minor), int(patch), PHASE[phase], int(num or 0))
+
+        installed = next((m.group(1) for m in re.finditer(r"^REACHABLE (\S+)", output, re.M)), "")
+        want = key(minimum)
+        if want is None:
+            print(f"::error::REACHABLE_MIN_REACHCTL_VERSION is not a version: {minimum}")
+            raise SystemExit(2)
+        have = key(installed)
+        if have is None or have < want:
+            print(f"::error title=reachctl too old::installed reachctl is {installed or 'unknown'}; install reachctl >= {minimum}.")
+            raise SystemExit(2)
+        print(f"reachctl {installed} >= {minimum}")
+        PY
+
     # Saved only after a successful install, and only when this version's key
     # was not restored exactly: a hit means the cache already holds it.
     - name: Save Reachable cache

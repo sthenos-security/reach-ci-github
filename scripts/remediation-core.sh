@@ -54,7 +54,10 @@ PY
 
 agent_timeout_sec="$(sanitize_positive_int "${REACHABLE_AGENT_TIMEOUT_SEC-}" 1800 REACHABLE_AGENT_TIMEOUT_SEC)"
 max_batches="$(sanitize_positive_int "${REACHABLE_MAX_BATCHES-}" 3 REACHABLE_MAX_BATCHES)"
-rescan_strategy="$(sanitize_token "${REACHABLE_RESCAN_STRATEGY-}" each_batch)"
+# AGENT-ORCHESTRATED-REMEDIATION.md "CI Control Loop": the default is one
+# final proof scan (the workflow's "Final proof scan" step). each_batch is for
+# debugging or per-batch proof artifacts.
+rescan_strategy="$(sanitize_token "${REACHABLE_RESCAN_STRATEGY-}" final_only)"
 signal_types="$(sanitize_token "${REACHABLE_SIGNAL_TYPES-}" all)"
 # Profile is owned by the installed reachctl (default balanced). Do not pass
 # --profile from CI/CD.
@@ -72,6 +75,32 @@ case "$rescan_strategy" in
     exit 2
     ;;
 esac
+
+# Every scan in the job uses the provider the entry (baseline) scan used, so the
+# AI answers it cached are reused. Unset means reachctl auto-detects, as the
+# baseline did. `reachctl scan` has no model flag: the provider owns the model.
+provider_args=()
+if [ -n "${REACHABLE_LLM_PROVIDER:-}" ]; then
+  provider_args+=(--ai-provider "$REACHABLE_LLM_PROVIDER")
+fi
+
+# reachctl selects a batch from the latest scan in repo.db and has no flag to
+# leave out rules an earlier handoff already carried. Without a rescan between
+# handoffs that scan does not change, so a second handoff would carry the SAME
+# rules again. final_only therefore makes ONE handoff with the whole queue
+# (--max-batch-rules 0 lifts reachctl's per-pass rule cap; its queue hard limit
+# still applies and fails by name). each_batch keeps reachctl's own batch size:
+# its rescan refreshes repo.db before the next selection.
+batch_args=()
+if [ "$rescan_strategy" = "final_only" ]; then
+  if [ "$max_batches" -gt 1 ]; then
+    echo "rescan_strategy=final_only: one handoff carries the whole queue; REACHABLE_MAX_BATCHES=${max_batches} applies to each_batch only."
+  else
+    echo "rescan_strategy=final_only: one handoff carries the whole queue."
+  fi
+  max_batches=1
+  batch_args=(--max-batch-rules 0)
+fi
 
 signal_args=()
 # signal_types=all means "use reachctl default scope" (config default is all
@@ -106,13 +135,14 @@ for batch in $(seq 1 "$max_batches"); do
   # orchestrator opts into a path, so keep this explicit and clean the same path.
   # Standard path-B argv: ci/branch handoff. Do not pin --profile / --all /
   # --batch-size / --max-iterations. max_batches is adapter handoffs, not
-  # reachctl iteration math.
+  # reachctl iteration math. batch_args is set only by final_only (see above).
   reachctl remediate . \
     --context ci \
     --output-dir .reachable/remediation-bundle \
     --agent "${REACHABLE_AGENT}" \
     --mode branch \
     --branch-name "$branch" \
+    ${batch_args[@]+"${batch_args[@]}"} \
     ${signal_args[@]+"${signal_args[@]}"} | tee "$bundle_log"
 
   if [ ! -f .reachable/remediation-bundle/prompt.md ]; then
@@ -172,7 +202,8 @@ for batch in $(seq 1 "$max_batches"); do
     # older reachctl that does not know about roles still honours it.
     REACHABLE_SCAN_ROLE=campaign_attempt \
     REACHABLE_REMEDIATION_RUN_ID="${REACHABLE_REMEDIATION_RUN_ID:-}" \
-      reachctl scan . --ci --no-publish --fail-on any --branch "$branch" --commit "$(git rev-parse HEAD)" --no-dashboard || rescan_status=$?
+      reachctl scan . --ci --no-publish --fail-on any --branch "$branch" --commit "$(git rev-parse HEAD)" --no-dashboard \
+        ${provider_args[@]+"${provider_args[@]}"} || rescan_status=$?
     # The stop signal is reachctl's own exit code (0 pass, 1 scan error,
     # 2 findings at the threshold), never the printed banner. --fail-on any
     # counts every row that is not NOT_REACHABLE, not NON_PROD and not settled

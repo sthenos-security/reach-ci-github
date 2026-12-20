@@ -44,7 +44,7 @@ inputs:
   rescan_strategy:
     description: Rescan after each batch or only once at the end.
     required: false
-    default: each_batch
+    default: final_only
   fail_on:
     description: Customer-facing verdict threshold.
     required: false

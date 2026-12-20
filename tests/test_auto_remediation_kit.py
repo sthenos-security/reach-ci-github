@@ -290,7 +290,7 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("remediation-core sanitizer smoke ok (5 cases)", proc.stdout)
+        self.assertIn("remediation-core sanitizer smoke ok (7 cases)", proc.stdout)
 
     def test_agent_output_goes_to_the_private_log_only(self) -> None:
         self.assertIn('agent_log_dir="${REACHABLE_AGENT_LOG_DIR:-.reachable/private-agent-logs}"', REMEDIATION_CORE)
@@ -564,3 +564,88 @@ class HardenedLaneEgressTests(unittest.TestCase):
         which is the drift the derivation removes."""
         self.assertIn("Do not edit this line to change where scans go", self.HARDENED_WORKFLOW)
         self.assertIn("reachctl doctor set reachable-endpoint", self.HARDENED_WORKFLOW)
+
+
+class FinalOnlyRescanTests(unittest.TestCase):
+    """G2 (change set 2026-12-19): the default rescan strategy is final_only, one
+    final proof scan judges, and every scan in the job uses the entry scan's AI
+    provider. Behaviour is proved in test-remediation-core-sanitizers.sh cases 6-7."""
+
+    def test_default_strategy_is_final_only_everywhere(self) -> None:
+        declared = WORKFLOW[WORKFLOW.index("      rescan_strategy:\n"):]
+        declared = declared[: declared.index("\n      fail_on:")]
+        self.assertIn("        default: final_only", declared)
+        self.assertIn("  rescan_strategy:\n    description: Rescan after each batch or only once at the end.\n    required: false\n    default: final_only\n", ROOT_ACTION)
+        self.assertIn('sanitize_token "${REACHABLE_RESCAN_STRATEGY-}" final_only', REMEDIATION_CORE)
+
+    def test_each_batch_stays_available(self) -> None:
+        self.assertIn("each_batch|final_only)", REMEDIATION_CORE)
+        self.assertIn('"${REACHABLE_RESCAN_STRATEGY}" each_batch final_only', WORKFLOW)
+
+    def test_every_scan_in_the_workflow_gets_the_entry_provider(self) -> None:
+        for name in ("Baseline scan", "Final proof scan"):
+            step = WORKFLOW[WORKFLOW.index(f"      - name: {name}"):]
+            step = step[: step.index("\n      - name: ", 10)]
+            self.assertIn('provider_args+=(--ai-provider "$REACHABLE_LLM_PROVIDER")', step, name)
+            self.assertIn('"${provider_args[@]}"', step, name)
+
+
+def _version_gate_script() -> str:
+    step = SETUP_ACTION[SETUP_ACTION.index("    - name: Require the minimum reachctl version"):]
+    body = step[step.index("      run: |\n") + len("      run: |\n"):]
+    lines = []
+    for line in body.splitlines():
+        if line.strip() and not line.startswith("        "):
+            break  # the run block ends at the first line indented less than it
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines) + "\n")
+
+
+class ReachctlVersionGateTests(unittest.TestCase):
+    """The tag declares the oldest reachctl it works with and stops, naming the
+    version to install, when the installed one is older. No skip."""
+
+    def _run(self, version_output: str, minimum: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "reachctl"
+            fake.write_text(
+                "#!/usr/bin/env bash\n[ \"$*\" = version ] || exit 4\nprintf '%s\\n' \"$FAKE_VERSION_OUTPUT\"\n",
+                encoding="utf-8",
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            env = {
+                "PATH": f"{tmp}:/usr/bin:/bin",
+                "HOME": tmp,
+                "FAKE_VERSION_OUTPUT": version_output,
+                "REACHABLE_MIN_REACHCTL_VERSION": minimum,
+            }
+            return subprocess.run(
+                ["bash", "-c", _version_gate_script()], env=env, capture_output=True, text=True, check=False
+            )
+
+    def test_older_reachctl_stops_with_the_version_to_install(self) -> None:
+        proc = self._run("venv bootstrap banner\nREACHABLE 1.0.0rc9\n\nPython: 3.12", "1.0.0rc10")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("install reachctl >= 1.0.0rc10", proc.stdout + proc.stderr)
+        self.assertIn("1.0.0rc9", proc.stdout + proc.stderr)
+
+    def test_same_or_newer_reachctl_passes(self) -> None:
+        for installed in ("1.0.0rc10", "1.0.0", "1.0.1rc1", "1.1.0", "2.0.0+local.3"):
+            proc = self._run(f"REACHABLE {installed}", "1.0.0rc10")
+            self.assertEqual(proc.returncode, 0, installed + proc.stdout + proc.stderr)
+
+    def test_prerelease_is_older_than_its_release(self) -> None:
+        proc = self._run("REACHABLE 1.0.0rc12", "1.0.0")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("install reachctl >= 1.0.0", proc.stdout + proc.stderr)
+
+    def test_unreadable_version_stops(self) -> None:
+        proc = self._run("something else", "1.0.0rc10")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("install reachctl >= 1.0.0rc10", proc.stdout + proc.stderr)
+
+    def test_the_minimum_is_declared_in_the_action_and_runs_on_both_installs(self) -> None:
+        self.assertRegex(SETUP_ACTION, r"REACHABLE_MIN_REACHCTL_VERSION: \"\d+\.\d+\.\d+[^\"]*\"")
+        step = SETUP_ACTION[SETUP_ACTION.index("    - name: Require the minimum reachctl version"):]
+        step = step[: step.index("\n    - name: ", 10)]
+        self.assertNotIn("if:", step)
