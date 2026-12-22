@@ -755,6 +755,41 @@ jobs:
           echo "::error::remediation left work undone (reachctl exit 9); the outcomes are recorded in dispositions.json, nothing is pushed"
           exit 9
 
+      # The agent runs with the job's keys in its environment, and GitHub masks logs, not
+      # artifacts. A file under .reachable/ci-artifacts that holds a secret's value (the patch
+      # carries the whole commit) is deleted before the upload, and the failed step stops the
+      # push. Only file names and secret names are printed.
+      - name: Keep secrets out of the artifacts
+        if: always()
+        shell: bash
+        env:
+          REACHABLE_API_KEY: ${{ secrets.REACHABLE_API_KEY }}
+          REACHABLE_GITHUB_TOKEN: ${{ secrets.REACHABLE_GITHUB_TOKEN }}
+          REACHABLE_COPILOT_USER_TOKEN: ${{ secrets.REACHABLE_COPILOT_USER_TOKEN }}
+          MCP_GITHUB_TOKEN: ${{ secrets.MCP_GITHUB_TOKEN }}
+          REACH_CORE_TOKEN: ${{ secrets.REACH_CORE_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+
+          names = ("REACHABLE_API_KEY", "REACHABLE_GITHUB_TOKEN", "REACHABLE_COPILOT_USER_TOKEN", "MCP_GITHUB_TOKEN",
+                   "REACH_CORE_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN")
+          values = {n: os.environ[n].strip().encode() for n in names if os.environ.get(n, "").strip()}
+          leaked = False
+          for path in sorted(p for p in Path(".reachable/ci-artifacts").rglob("*") if p.is_file()):
+              data = path.read_bytes()
+              found = [n for n, v in values.items() if v in data]
+              if found:
+                  leaked = True
+                  path.unlink()
+                  print(f"::error::{path} held the value of {', '.join(found)}; deleted, not uploaded. Rotate it.")
+          raise SystemExit(1 if leaked else 0)
+          PY
+
       - name: Push remediation branch
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate && !inputs.rescan_only }}
         shell: bash
