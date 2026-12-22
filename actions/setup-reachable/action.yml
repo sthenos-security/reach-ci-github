@@ -160,12 +160,12 @@ runs:
 
     # The oldest reachctl this release of the toolkit works with. The step stops,
     # naming the version to install, when the installed one is older. No skip.
-    # PLACEHOLDER: set REACHABLE_MIN_REACHCTL_VERSION to the first reachctl release
-    # that carries the G1/G2 changes (change set 2026-12-19) before tagging.
+    # 1.0.0rc10 is the first release with `remediate --record-agent-output` and
+    # `--finalize-ci --build-status` (reach-core 60e672119); rc9 rejects those flags.
     - name: Require the minimum reachctl version
       shell: bash
       env:
-        REACHABLE_MIN_REACHCTL_VERSION: "1.0.0rc9"
+        REACHABLE_MIN_REACHCTL_VERSION: "1.0.0rc10"
       run: |
         set -euo pipefail
         version_output="$(reachctl version 2>&1)" || true

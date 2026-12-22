@@ -486,10 +486,12 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
             ["bash", "-c", script],
             cwd=tmp,
             env={"PATH": f"{stub.parent}:/usr/bin:/bin:/opt/homebrew/bin", "GITHUB_RUN_ID": "1",
+                 "GITHUB_OUTPUT": str(tmp / "output"),
                  "GITHUB_STEP_SUMMARY": str(summary), "REACHABLE_BUILD_STATUS": status, "REACHABLE_BUILD_LOG": log},
             capture_output=True, text=True, timeout=60, check=False,
         )
         argv = (tmp / "argv").read_text(encoding="utf-8").splitlines() if (tmp / "argv").exists() else []
+        self.record_output = (tmp / "output").read_text(encoding="utf-8") if (tmp / "output").exists() else ""
         return proc.returncode, argv, proc.stdout + proc.stderr + summary.read_text(encoding="utf-8")
 
     def test_the_record_step_hands_the_build_status_on_and_treats_exit_9_as_recorded(self) -> None:
@@ -506,8 +508,10 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
                 self.assertIn("--build-status=failed", argv)
                 self.assertIn("--build-log=/tmp/b.log", argv)
                 self.assertIn("incomplete, recorded", out)
+                self.assertEqual(self.record_output, "remediation_outcome=incomplete\n")
                 rc, argv, out = self._run_record_step(script, status="passed", log="", reachctl_exit=0)
                 self.assertEqual(rc, 0, out)
+                self.assertEqual(self.record_output, "")
                 self.assertIn("--build-status=passed", argv)
                 self.assertFalse([a for a in argv if a.startswith("--build-log")], argv)
                 rc, argv, out = self._run_record_step(script, status="", log="", reachctl_exit=0)
@@ -523,6 +527,18 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
                 start = text.index(f"{indent}- name: {name}\n")
                 step = text[start : text.index(f"\n{indent}- name:", start + 1)]
                 self.assertIn("if: ${{ !cancelled() &&", step)
+
+    def test_unfinished_remediation_fails_the_run_before_any_push(self) -> None:
+        """Contract revision 2026-12-19 item 3: exit 9 fails the run even when the proof scan is green."""
+        for text, indent in ((WORKFLOW, "      "), (ROOT_ACTION, "    ")):
+            step = _step_named(text, indent, "Stop on unfinished remediation")
+            self.assertIn("steps.record-outcomes.outputs.remediation_outcome == 'incomplete'", step)
+            self.assertIn(f"{indent}  id: record-outcomes\n", _step_named(text, indent, "Record finding outcomes"))
+            proc = subprocess.run(["bash", "-c", _step_script(step, indent)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 9)
+            stop = text.index("- name: Stop on unfinished remediation\n")
+            self.assertLess(text.index("- name: Record finding outcomes\n"), stop)
+            self.assertLess(stop, text.index("- name: Push remediation branch\n"))
 
     def test_the_record_step_runs_after_each_batch_on_the_private_log(self) -> None:
         self.assertIn('--record-agent-output="$agent_log" --run-id="$run_id"', REMEDIATION_CORE)

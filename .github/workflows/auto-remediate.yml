@@ -282,7 +282,7 @@ jobs:
 
       - name: Setup Reachable
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' }}
-        uses: sthenos-security/reach-ci-github/actions/setup-reachable@v1.2.3
+        uses: sthenos-security/reach-ci-github/actions/setup-reachable@v1.2.4
         env:
           REACHABLE_API_KEY: ${{ secrets.REACHABLE_API_KEY }}
           REACHABLE_GITHUB_TOKEN: ${{ secrets.REACHABLE_GITHUB_TOKEN }}
@@ -452,7 +452,7 @@ jobs:
       - name: Remediate and verify
         id: remediate
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only }}
-        uses: sthenos-security/reach-ci-github/actions/remediation-core@v1.2.3
+        uses: sthenos-security/reach-ci-github/actions/remediation-core@v1.2.4
         env:
           REACHABLE_API_KEY: ${{ secrets.REACHABLE_API_KEY }}
           REACHABLE_GITHUB_TOKEN: ${{ secrets.REACHABLE_GITHUB_TOKEN }}
@@ -688,6 +688,7 @@ jobs:
             0) ;;
             9)
               echo "::warning::remediation incomplete, recorded (reachctl exit 9): see dispositions.json"
+              echo "remediation_outcome=incomplete" >> "${GITHUB_OUTPUT}"
               echo "Remediation outcome: **incomplete, recorded** (reachctl exit 9; build: ${REACHABLE_BUILD_STATUS:-unverifiable})" >> "${GITHUB_STEP_SUMMARY}"
               ;;
             *)
@@ -745,6 +746,15 @@ jobs:
           echo "::error::the fixed app does not build; the outcomes are recorded, nothing is pushed"
           exit 1
 
+      # REMEDIATION-ACCEPTANCE-CONTRACT.md revision 2026-12-19 item 3: work left undone fails
+      # the run, even when the proof scan passes its --fail-on threshold. The artifacts still upload.
+      - name: Stop on unfinished remediation
+        if: ${{ !cancelled() && steps.record-outcomes.outputs.remediation_outcome == 'incomplete' }}
+        shell: bash
+        run: |
+          echo "::error::remediation left work undone (reachctl exit 9); the outcomes are recorded in dispositions.json, nothing is pushed"
+          exit 9
+
       - name: Push remediation branch
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate && !inputs.rescan_only }}
         shell: bash
@@ -790,7 +800,7 @@ jobs:
       - name: Open remediation PR
         id: open-remediation-pr
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && inputs.remediate && !inputs.rescan_only && inputs.create_pr && env.REACHABLE_BRANCH_PUSHED == 'true' }}
-        uses: sthenos-security/reach-ci-github/actions/open-remediation-pr@v1.2.3
+        uses: sthenos-security/reach-ci-github/actions/open-remediation-pr@v1.2.4
         with:
           branch: ${{ env.REACHABLE_REMEDIATION_BRANCH }}
           base: ${{ inputs.target_branch }}
