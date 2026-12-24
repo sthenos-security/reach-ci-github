@@ -222,11 +222,30 @@ class MarketplaceSourceRefTests(unittest.TestCase):
 
 
 class SetupCacheAndInstallTests(unittest.TestCase):
-    def test_cache_is_keyed_on_the_resolved_version_and_saved_only_on_a_miss(self) -> None:
-        key = "key: reachable-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}"
-        self.assertEqual(SETUP_ACTION.count(key), 2)  # restore and save use the same key
-        self.assertNotIn("github.run_id", SETUP_ACTION)
-        self.assertIn("if: ${{ steps.restore-cache.outputs.cache-hit != 'true' }}", SETUP_ACTION)
+    def test_scan_results_are_kept_after_the_scan_and_only_by_the_default_branch(self) -> None:
+        """reach-core docs/design/REMEDIATION-SPEED.md section 1. The cache was saved before the scan, once per version,
+        so no scan's results were ever kept."""
+        self.assertNotIn("actions/cache/save", SETUP_ACTION)  # nothing is saved before the scan
+        self.assertIn("-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}", SETUP_ACTION)
+
+        def results_paths(text: str) -> list[str]:
+            block = text[text.index("          path: |\n" if "          path: |\n" in text else "        path: |\n"):]
+            lines = [line.strip() for line in block.splitlines()[1:]]
+            return lines[:next(n for n, line in enumerate(lines) if "~/.reachable" not in line)]
+        kept = results_paths(SETUP_ACTION)
+        # A new folder must be checked for keys first; the whole ~/.reachable holds keys, credentials and the config.
+        self.assertEqual(kept, [
+            "~/.reachable/cache/*", "!~/.reachable/cache/grype-db", "~/.reachable/venv", "~/.reachable/tools",
+            "~/.reachable/vendor-wheels", "~/.reachable/yara-rules", "~/.reachable/repository-ids", "~/.reachable/scans",
+            "~/.reachable/registry.db*"])
+        for text in (WORKFLOW, ROOT_ACTION):
+            start = text.index("- name: Keep the scan results\n")
+            save = text[start:text.index("- name: Create remediation branch", start)]
+            self.assertEqual(results_paths(save), kept)  # GitHub finds a cache only under the same paths
+            self.assertIn("github.ref_name == github.event.repository.default_branch", save)
+            self.assertIn("steps.baseline-scan.outcome == 'failure'", save)  # findings that fail the job keep the results
+            self.assertLess(text.index("- name: Baseline scan\n"), start)
+            self.assertLess(start, text.index("- name: Remediate and verify\n"))  # before the agent can change them
         self.assertIn('pointer="https://sthenosec.com/download/manifest.json"', SETUP_ACTION)
         self.assertIn('pointer="${DIST_BASE_URL%/}/latest.json"', SETUP_ACTION)
 
@@ -312,7 +331,7 @@ class RemediationCoreAgentLogAndStopTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("remediation-core sanitizer smoke ok (8 cases)", proc.stdout)
+        self.assertIn("remediation-core sanitizer smoke ok (13 cases)", proc.stdout)
 
     def test_agent_output_goes_to_the_private_log_only(self) -> None:
         self.assertIn('agent_log_dir="${REACHABLE_AGENT_LOG_DIR:-.reachable/private-agent-logs}"', REMEDIATION_CORE)

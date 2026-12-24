@@ -36,8 +36,7 @@ inputs:
 runs:
   using: composite
   steps:
-    # The cache is keyed on the Reachable version this run installs, so a run
-    # on an unchanged release restores an exact hit and saves nothing.
+    # The newest results of an earlier run, for this Reachable version if there are any, else of the version before.
     - name: Resolve Reachable version
       id: version
       shell: bash
@@ -76,11 +75,44 @@ runs:
       if: ${{ inputs.fresh-scan != 'true' }}
       uses: actions/cache/restore@v4
       with:
-        path: ~/.reachable
-        key: reachable-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}
+        # The same list as "Keep the scan results" in the workflow and the Marketplace action: GitHub finds a cache only
+        # under the same paths. Never the key, credential or config files beside these folders.
+        path: |
+          ~/.reachable/cache/*
+          !~/.reachable/cache/grype-db
+          ~/.reachable/venv
+          ~/.reachable/tools
+          ~/.reachable/vendor-wheels
+          ~/.reachable/yara-rules
+          ~/.reachable/repository-ids
+          ~/.reachable/scans
+          ~/.reachable/registry.db*
+        key: reachable-results-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          reachable-${{ runner.os }}-${{ github.repository_id }}-
-          reachable-${{ runner.os }}-
+          reachable-results-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}-
+          reachable-results-${{ runner.os }}-${{ github.repository_id }}-
+
+    # 4.1 GB, 640 MB compressed: kept apart, and stored again only when it changed.
+    - name: Restore the vulnerability database
+      id: restore-db
+      if: ${{ inputs.fresh-scan != 'true' }}
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.reachable/cache/grype-db
+        key: reachable-grype-db-${{ runner.os }}-newest
+        restore-keys: |
+          reachable-grype-db-${{ runner.os }}-
+
+    # The job saves both after its scan, before the agent or the project's build runs.
+    - name: Name the caches this run may write
+      shell: bash
+      env:
+        RESULTS_KEY: reachable-results-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+        RESTORED_DB_KEY: ${{ steps.restore-db.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        echo "REACHABLE_RESULTS_CACHE_KEY=${RESULTS_KEY}" >> "$GITHUB_ENV"
+        echo "REACHABLE_RESTORED_DB_KEY=${RESTORED_DB_KEY}" >> "$GITHUB_ENV"
 
     - name: Install Reachable FROM SOURCE
       if: ${{ inputs.source-ref != '' }}
@@ -196,13 +228,6 @@ runs:
 
     # Saved only after a successful install, and only when this version's key
     # was not restored exactly: a hit means the cache already holds it.
-    - name: Save Reachable cache
-      if: ${{ steps.restore-cache.outputs.cache-hit != 'true' }}
-      uses: actions/cache/save@v4
-      with:
-        path: ~/.reachable
-        key: reachable-${{ runner.os }}-${{ github.repository_id }}-${{ steps.version.outputs.version }}
-
     # Wheel install: prove the AI key works BEFORE any scan, with the product's
     # own probe (`reachctl doctor --agent-safe --check-keys --json`, the `ai`
     # connection; "working" = usable). Each AI key in the env is probed alone,

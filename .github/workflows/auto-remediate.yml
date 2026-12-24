@@ -319,6 +319,7 @@ jobs:
             "${{ inputs.target_branch }}" "$(git rev-parse HEAD)" > .reachable/ci-artifacts/reachable-report.json
 
       - name: Baseline scan
+        id: baseline-scan
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' }}
         shell: bash
         env:
@@ -370,6 +371,48 @@ jobs:
             --sarif .reachable/ci-artifacts/reachable.sarif \
             "${provider_args[@]}" \
             "${extra_args[@]}"
+
+      # Keep the scan's results for the next run, also when the scan failed the job, and before the agent or the project's
+      # build can change them. Only a run on the default branch, scanning that branch, writes them: a branch cannot plant a
+      # result that hides a finding later (reach-core docs/design/REMEDIATION-SPEED.md section 1).
+      - name: Name the vulnerability database
+        id: vulnerability-db
+        if: ${{ !cancelled() && (steps.baseline-scan.outcome == 'success' || steps.baseline-scan.outcome == 'failure') && github.ref_name == inputs.target_branch && (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          record="$HOME/.reachable/cache/grype-db/6/import.json"
+          if [ ! -f "$record" ]; then
+            echo "::warning::no vulnerability database record at $record; the database is not kept for the next run"
+            exit 0
+          fi
+          key="reachable-grype-db-${RUNNER_OS}-$(sha256sum "$record" | cut -c1-16)"
+          if [ "$key" != "${REACHABLE_RESTORED_DB_KEY:-}" ]; then
+            echo "key=$key" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keep the vulnerability database
+        if: ${{ !cancelled() && steps.vulnerability-db.outputs.key != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.reachable/cache/grype-db
+          key: ${{ steps.vulnerability-db.outputs.key }}
+
+      - name: Keep the scan results
+        if: ${{ !cancelled() && (steps.baseline-scan.outcome == 'success' || steps.baseline-scan.outcome == 'failure') && github.ref_name == inputs.target_branch && (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch) && env.REACHABLE_RESULTS_CACHE_KEY != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.reachable/cache/*
+            !~/.reachable/cache/grype-db
+            ~/.reachable/venv
+            ~/.reachable/tools
+            ~/.reachable/vendor-wheels
+            ~/.reachable/yara-rules
+            ~/.reachable/repository-ids
+            ~/.reachable/scans
+            ~/.reachable/registry.db*
+          key: ${{ env.REACHABLE_RESULTS_CACHE_KEY }}
 
       - name: Create remediation branch
         if: ${{ env.REACHABLE_SCAN_MODE != 'nop' && env.REACHABLE_AI_MODE != 'copilot-github' && inputs.remediate && !inputs.rescan_only }}
@@ -563,7 +606,7 @@ jobs:
           : > "$private_dir/failed.part"
 
           while IFS= read -r manifest; do
-            case "/$manifest" in ""|/|*/node_modules/*|*/vendor/*|*/testdata/*) continue ;; esac
+            case "/$manifest" in /|*/node_modules/*|*/vendor/*|*/testdata/*) continue ;; esac
             case "$manifest" in */*) dir="${manifest%/*}" ;; *) dir=. ;; esac
             touched "$dir" || continue
             case "$manifest" in

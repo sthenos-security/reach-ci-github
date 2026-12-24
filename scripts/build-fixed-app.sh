@@ -67,7 +67,7 @@ fi
 : > "$private_dir/failed.part"
 
 while IFS= read -r manifest; do
-  case "/$manifest" in ""|/|*/node_modules/*|*/vendor/*|*/testdata/*) continue ;; esac
+  case "/$manifest" in /|*/node_modules/*|*/vendor/*|*/testdata/*) continue ;; esac
   case "$manifest" in */*) dir="${manifest%/*}" ;; *) dir=. ;; esac
   touched "$dir" || continue
   case "$manifest" in
