@@ -22,13 +22,14 @@ set -euo pipefail
 case "${1:-}" in
   remediate)
     printf '%s\n' "$*" >> "$PWD/remediate-args.log"
-    output_dir=""; cleanup=false; emit_prompt=false; run_id=""; record_log=""
+    output_dir=""; cleanup=false; emit_prompt=false; run_id=""; record_log=""; build_log=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --record-agent-output=*) record_log="${1#*=}"; shift ;;
         --run-id=*) run_id="${1#*=}"; shift ;;
         --output-dir) output_dir="${2:-}"; shift 2 ;;
         --cleanup) cleanup=true; shift ;;
+        --build-log=*) build_log="${1#*=}"; shift ;;
         --emit-prompt) emit_prompt=true; shift ;;
         --run-id) run_id="${2:-}"; shift 2 ;;
         *) shift ;;
@@ -51,6 +52,10 @@ case "${1:-}" in
       if [[ "$run_id" != "fake-run-${issued}" ]]; then
         echo "emit-prompt asked for unknown run id: $run_id" >&2
         exit 2
+      fi
+      if [[ -n "$build_log" && "${FAKE_OLD_REACHCTL:-}" != "1" ]]; then
+        printf '# Reachable build repair\n%s\n' "$(cat "$build_log")"
+        exit 0
       fi
       printf '%s\n' "$FAKE_PROMPT"
       exit 0
@@ -107,7 +112,15 @@ prompt="${2:?prompt required}"
 # The core pipes the prompt on stdin ("-"); it must not be read from disk.
 test "$prompt" = "-"
 prompt_text="$(cat)"
+case "$prompt_text" in
+  "# Reachable build repair"*)
+    echo "budget=${CLAUDE_MAX_BUDGET_USD:-unset}" >> "$FAKE_STATE/repairs"
+    [ "${FAKE_REPAIR_WORKS:-1}" = 1 ] && echo repaired > app.txt
+    exit 0
+    ;;
+esac
 test "$prompt_text" = "$FAKE_PROMPT"
+echo '{"type":"result","total_cost_usd":1.25}'
 echo "OpenAI Codex v0.0.0 (fake)"
 echo "--------"
 echo "user"
@@ -265,4 +278,46 @@ test ! -e "$tmpdir/agentfail/repo/record-args.log" || fail agentfail "recorded a
 awk '/--record-agent-output/{r=NR} /^ *reachctl scan \. /{if(!s)s=NR} END{exit !(r && s && r<s)}' "$ROOT/scripts/remediation-core.sh" \
   || fail clean2 "the record step is not before the per-batch rescan"
 
-echo "remediation-core sanitizer smoke ok (8 cases)"
+# The one build repair (REACHABLE_PIPELINE_BUILDS=true). The fake build fails until app.txt says repaired.
+cat > "$bin_dir/fake-build.sh" <<'SH'
+#!/usr/bin/env bash
+mkdir -p .reachable/private-build; echo x >> "$FAKE_STATE/builds"
+echo "undefined: helper" > .reachable/private-build/build.log
+status=failed; grep -qs repaired app.txt && status=passed
+{ echo "build_status=$status"; echo "build_log=.reachable/private-build/build.log"; } >> "$GITHUB_OUTPUT"
+SH
+# run_repair NAME [VAR=VALUE...]
+run_repair() {
+  local name="$1"; shift
+  export FAKE_STATE="$tmpdir/$name"; mkdir -p "$FAKE_STATE"; : > "$FAKE_STATE/repairs"; : > "$FAKE_STATE/builds"
+  export REACHABLE_BUILD_SCRIPT="$bin_dir/fake-build.sh" REACHABLE_PIPELINE_BUILDS=true
+  ( [ "$#" -eq 0 ] || export "$@"; CASE_STRATEGY=final_only run_case "$name" 0 1 1 )
+  unset REACHABLE_BUILD_SCRIPT REACHABLE_PIPELINE_BUILDS
+}
+lines() { wc -l < "$1" | tr -d ' '; }
+
+run_repair repair
+[ "$(cat "$tmpdir/repair/status")" = 0 ] || fail repair "exit $(cat "$tmpdir/repair/status")"
+[ "$(cat "$tmpdir/repair/repairs")" = "budget=3.75" ] || fail repair "want one repair with the money left (3.75): $(cat "$tmpdir/repair/repairs")"
+git -C "$tmpdir/repair/repo" show HEAD:app.txt | grep -q repaired || fail repair "the repair is not committed"
+grep -q "undefined: helper" "$tmpdir/repair/core.out" "$tmpdir/repair/core.err" && fail repair "the build log reached the job log"
+
+# A repair that does not help is not tried again; the template's own build then stops the job.
+run_repair no_help FAKE_REPAIR_WORKS=0
+[ "$(cat "$tmpdir/no_help/status")" = 0 ] || fail no_help "exit $(cat "$tmpdir/no_help/status")"
+[ "$(lines "$tmpdir/no_help/repairs")" = 1 ] || fail no_help "want exactly one repair"
+
+# No money left: no repair.
+run_repair no_money CLAUDE_MAX_BUDGET_USD=1.25
+[ "$(lines "$tmpdir/no_money/repairs")" = 0 ] || fail no_money "a repair ran without money left"
+
+# A reachctl without the repair prompt answers with the whole first prompt: that must never reach the agent again.
+run_repair old_reachctl FAKE_OLD_REACHCTL=1
+[ "$(cat "$tmpdir/old_reachctl/status")" != 0 ] || fail old_reachctl "an old reachctl was accepted"
+
+# Switched off: the core builds nothing.
+export FAKE_STATE="$tmpdir/off_state"; mkdir -p "$FAKE_STATE"; : > "$FAKE_STATE/builds"
+CASE_STRATEGY=final_only run_case switched_off 0 1 1
+[ "$(lines "$FAKE_STATE/builds")" = 0 ] || fail switched_off "built without REACHABLE_PIPELINE_BUILDS"
+
+echo "remediation-core sanitizer smoke ok (13 cases)"

@@ -14,5 +14,10 @@ runs:
         export REACHABLE_STAGE_PATHS_PY="$toolkit_root/scripts/stage-paths.py"
         export REACHABLE_SANITIZE_AGENT_LOG_PY="$toolkit_root/scripts/sanitize-agent-log.py"
         export REACHABLE_CORE_OUTPUTS_PATH="$outputs_file"
+        # The job builds every app the fix touched after the agent, and gives it the build error once. So reachctl
+        # tells the agent not to install, build or test (reach-core docs/design/REMEDIATION-SPEED.md section 2).
+        export REACHABLE_PIPELINE_BUILDS=true
+        export REACHABLE_BUILD_SCRIPT="$toolkit_root/scripts/build-fixed-app.sh"
+        export REACHABLE_BUILD_BASE="${REACHABLE_CHECKOUT_SHA:?REACHABLE_CHECKOUT_SHA is required}"
         "$toolkit_root/scripts/remediation-core.sh"
         cat "$outputs_file" >> "$GITHUB_ENV"

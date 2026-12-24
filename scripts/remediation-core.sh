@@ -67,6 +67,7 @@ stage_paths_py="${REACHABLE_STAGE_PATHS_PY:-./scripts/stage-paths.py}"
 outputs_path="${REACHABLE_CORE_OUTPUTS_PATH:-}"
 proof_commit="$(git rev-parse HEAD)"
 remediation_committed="false"
+agent_seconds=0
 
 case "$rescan_strategy" in
   each_batch|final_only) ;;
@@ -181,9 +182,11 @@ for batch in $(seq 1 "$max_batches"); do
   mkdir -p "$agent_log_dir"
   agent_log="${agent_log_dir}/agent-batch-${batch}.log"
   agent_status=0
+  agent_started=$SECONDS
   run_with_timeout "$agent_timeout_sec" \
     bash -c 'reachctl remediate . --emit-prompt --run-id "$1" | "$2" "$3" -' \
     _ "$run_id" "$agent_runner" "${REACHABLE_AGENT}" > "$agent_log" 2>&1 || agent_status=$?
+  agent_seconds=$((agent_seconds + SECONDS - agent_started))
   echo "Reachable agent batch ${batch}: exit ${agent_status} (agent log kept private)"
   if [ "$agent_status" -ne 0 ]; then
     echo "Reachable agent failed; prompt-redacted tail of its log:" >&2
@@ -238,28 +241,77 @@ for batch in $(seq 1 "$max_batches"); do
   fi
 done
 
-stage_list="$(mktemp)"
-candidate_list="$(mktemp)"
-git ls-files --modified --others --exclude-standard -z > "$candidate_list"
-python3 "$stage_paths_py" "$candidate_list" "$stage_list"
-rm -f "$candidate_list"
-
-if [ ! -s "$stage_list" ]; then
+# commit_changes MESSAGE: commits what the agent changed, without generated files. Sets `committed`.
+commit_changes() {
+  local stage_list candidate_list
+  committed=false
+  stage_list="$(mktemp)"
+  candidate_list="$(mktemp)"
+  git ls-files --modified --others --exclude-standard -z > "$candidate_list"
+  python3 "$stage_paths_py" "$candidate_list" "$stage_list"
+  rm -f "$candidate_list"
+  if [ -s "$stage_list" ]; then
+    git add --pathspec-from-file="$stage_list" --pathspec-file-nul
+    if ! git diff --cached --quiet; then
+      git commit -m "$1"
+      committed=true
+    fi
+  fi
   rm -f "$stage_list"
+}
+
+commit_changes "fix: reachable remediation"
+if [ "$committed" != "true" ]; then
   echo "No remediation changes to commit."
   write_outputs
   exit 0
 fi
-
-git add --pathspec-from-file="$stage_list" --pathspec-file-nul
-rm -f "$stage_list"
-if git diff --cached --quiet; then
-  echo "No remediation changes to commit."
-  write_outputs
-  exit 0
-fi
-
-git commit -m "fix: reachable remediation"
 remediation_committed="true"
+
+# One build repair (reach-core docs/design/REMEDIATION-SPEED.md section 2, option B). The agent did not build, because
+# the pipeline does. When that build fails, the same dispatch gets the redacted end of the log once, inside the time and
+# cost this run has left. The template builds again and decides: a second failure stops the job before any push.
+repair_build() {
+  local outputs status left budget repair_log rc=0
+  outputs="$(mktemp)"
+  rm -rf .reachable/private-build
+  GITHUB_OUTPUT="$outputs" bash "$build_script"
+  status="$(sed -n 's/^build_status=//p' "$outputs")"
+  build_log="$(sed -n 's/^build_log=//p' "$outputs")"
+  rm -f "$outputs"
+  [ "$status" = "failed" ] || return 0
+
+  left=$((agent_timeout_sec - agent_seconds))
+  if [ "$left" -lt 60 ]; then
+    echo "Build repair: not started, ${left}s of the agent's ${agent_timeout_sec}s are left."
+    return 0
+  fi
+  # Claude Code reports what it spent; its repair gets the rest of the limit. Codex has no money limit, only the time.
+  budget="$(python3 - "$agent_log" "${CLAUDE_MAX_BUDGET_USD:-5}" <<'PY'
+import re, sys
+
+spent = re.findall(r'"total_cost_usd":\s*([0-9.]+)', open(sys.argv[1], encoding="utf-8", errors="replace").read())
+print(f"{float(sys.argv[2]) - (float(spent[-1]) if spent else 0):.2f}")
+PY
+)"
+  case "$budget" in
+    -*|0.0*) echo "Build repair: not started, the agent's cost limit is used up."; return 0 ;;
+  esac
+  repair_prompt="$(reachctl remediate . --emit-prompt --run-id="$run_id" --build-log="$build_log")"
+  case "$repair_prompt" in
+    "# Reachable build repair"*) ;;
+    *) echo "ERROR: this reachctl has no build repair prompt; update it." >&2; return 1 ;;
+  esac
+  repair_log="${agent_log_dir}/agent-build-repair.log"
+  echo "Build repair: the agent gets the build error once (${left}s left)."
+  printf '%s\n' "$repair_prompt" | CLAUDE_MAX_BUDGET_USD="$budget" run_with_timeout "$left" \
+    "$agent_runner" "${REACHABLE_AGENT}" - > "$repair_log" 2>&1 || rc=$?
+  echo "Build repair: agent exit ${rc} (agent log kept private)"
+  commit_changes "fix: repair the build of the reachable remediation"
+}
+if [ "${REACHABLE_PIPELINE_BUILDS:-false}" = "true" ]; then
+  build_script="${REACHABLE_BUILD_SCRIPT:?REACHABLE_BUILD_SCRIPT is required when REACHABLE_PIPELINE_BUILDS=true}"
+  repair_build
+fi
 proof_commit="$(git rev-parse HEAD)"
 write_outputs
